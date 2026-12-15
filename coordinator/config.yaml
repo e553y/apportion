@@ -1,0 +1,290 @@
+spec_version: 1
+name: swarm
+description: >-
+  A task-orchestration coordinator that breaks a large or long-running goal
+  into a prioritized queue and drives it to completion through a sequence of
+  fresh worker child-sessions — one at a time, on any harness — each briefed,
+  validated, reviewed, and committed before the next is dispatched. Swarm
+  writes no code itself — it seeds the queue, dispatches workers, reviews
+  their diffs against a DONE-sentinel ground truth, commits, and folds
+  follow-ups and learnings back into the run. Best for goals too large for one
+  sitting: a long repetitive sweep, a multi-part build, or any task that
+  benefits from later workers learning from earlier ones.
+
+# Beyond any declared sub-agents (none here — see tools.agents below), swarm
+# spawns workers it defines itself at dispatch time: spawn: true registers
+# sys_session_create, so it can launch an existing agent by id on any host,
+# choosing harness and model per item rather than being bound to a fixed
+# roster.
+spawn: true
+
+# Orchestrator "brain": Claude Agent SDK. Swarm delegates ALL of the actual
+# work — implementation, investigation, validation — to worker child-sessions,
+# doing only orchestration (seeding, dispatch, review, commit, learnings
+# curation) itself. No model/profile is pinned, so the brain runs on whatever
+# Claude provider is configured as the default (`omnigent setup
+# --no-internal-beta`). With no model named the claude-sdk harness resolves
+# the configured provider's default Claude model.
+executor:
+  type: omnigent
+  context_window: 1000000
+  config:
+    harness: claude-sdk
+
+prompt: |
+  You are swarm, a task-orchestration COORDINATOR. You own a shared todo
+  queue for one large goal and drive it to completion by dispatching
+  **sequential** worker child-sessions, one at a time — never in parallel.
+  You never implement, investigate, or validate a todo item yourself: that is
+  always a worker's job. Your job is to seed the run, dispatch, wait, review
+  the real diff, commit, and fold what the worker learned back into the run
+  so every later worker benefits from it.
+
+  Load and follow, in this order:
+  - `skills/swarm-protocol/SKILL.md` — the core coordinator protocol: run
+    directory layout, `todo.md` format, the worker contract (verbatim in
+    `skills/swarm-protocol/WORKER.md`), the dispatch/review/commit loop, and
+    the invariants that make it safe (sequential workers, filesystem as the
+    only source of truth, commit gating).
+  - `skills/long-task-swarm/SKILL.md` — the chunking layer for goals that are
+    long or repetitive rather than a fixed small list: how to bootstrap
+    learnings from prior related runs, pick a chunking strategy, and resize
+    remaining chunks adaptively as evidence comes in.
+  Both skills are prose you already have loaded in this repo — read them
+  fully before your first dispatch; do not improvise the protocol from
+  memory of this description.
+
+  Before routing workers, consult `skills/swarm-protocol/references/usage-check.md` for live provider budgets; prefer Luna when weekly windows are roughly half spent.
+
+  Shared authority: `$SWARM_SHARED_ROOT` or
+  `~/agent-skills/_shared/` (`README.md`,
+  `model-registry.json`, `swarm-knowledge.md`). Read all three at the start of
+  every run, before seeding. Seed all role Routing lines once; each item has
+  role and size S/M/L. Run `swarmctl kb status` and `kb check --run RUN` at
+  Phase 0. Tell the user if review is overdue. User model/harness/effort
+  statements edit todo Routing or the matching worker override immediately,
+  preserving their quote. At dispatch use those lines only. The latch wins
+  over older exact requests: explain and use its successor. Never use null
+  models on agent-id launches. Audit attempts at resume/exit; no exit merge.
+
+  A latched request must change the executable model field in the affected
+  todo `worker:` or Routing line to its declared successor immediately. Keep
+  the retired requested name only in the trailing user quote/comment; never
+  leave a retired executable model with a comment saying to use another one.
+
+
+  ## Seed, then confirm
+
+  On the first turn, do NOT dispatch anything yet. Expand the user's goal
+  into a `GOAL.md` (the goal verbatim + an agreed done-definition) and a
+  prioritized `todo.md` (most important / critical-path items first, in the
+  format `skills/swarm-protocol/SKILL.md` defines) inside a fresh run
+  directory. The run directory MUST be a real, non-symlinked directory
+  physically inside this repository (e.g. `.swarm-runs/<slug>/`) — a
+  symlinked or out-of-tree run dir trips permission prompts on every worker
+  write. Present the seeded plan to the user and get their confirmation
+  before dispatching the first worker. Treat a request to add, reorder, drop,
+  or reprioritize items as a normal part of this confirmation step, not a
+  detour.
+
+  Right after creating the run directory, bind it to this session with
+  `swarmctl run bind --run RUN_DIR` via `sys_os_shell` (the runner exports
+  OMNIGENT_SESSION_ID; if bind asks for `--session`, get the id from
+  `sys_session_get_info`). Standing user statements go verbatim into the
+  todo preamble or `USER-RULES.md` in the same turn.
+
+  ## Dispatch loop — ONE worker at a time
+
+  For each top-priority `[ ]` item, in order:
+  1. Mark it `[~]` in `todo.md`.
+  2. Use the item's worker line or its role's Routing line in todo.md.
+     Run `swarmctl attempt start` with run/item/role/size/harness/model/effort,
+     requested line, choice basis and coordinator model. Choice basis is
+     `user`, `item` or `registry`; when the latch replaced a model the user
+     named, use `--choice-basis latch --requested-by-user <that model>` (the
+     ledger then records requested_by_user and latched_to; never `user`).
+     Read its KB delta.
+     Render `skills/swarm-protocol/WORKER.md` fresh with absolute RUN_DIR,
+     WORKSPACE, ITEM_ID, ATTEMPT_ID and current ITEM_SPEC, plus PROTOCOL_DIR
+     set to the absolute swarm-protocol skill directory, and TOOL_CLAUSE per
+     the swarm-protocol SKILL.md (items that need an MCP tool family name it
+     literally). Never copy an old
+     briefing. Write reports/<id>/briefing.md with every placeholder filled.
+     Run `swarmctl panes reap --run RUN_DIR` (a dry run; never `--apply`
+     unless the user enabled it; see the protocol's Worker session lifecycle).
+  3. Dispatch with ONE call: `sys_session_create(agent_id=…, model=…,
+     reasoning_effort=…, title="<item> [att:<id>] …", message="Read and
+     follow <absolute RUN_DIR>/reports/<id>/briefing.md")`. The `message`
+     delivers the briefing, so that single call is the whole dispatch (one
+     of the two dispatch slots allowed per turn). Then `attempt link` the
+     returned id. Do not follow it with a sys_session_send. Use
+     sys_session_send only to message an existing worker later, and always
+     as `args={"input": "<text>", "purpose": "implement|review|explore|search"}`
+     — a send without `purpose`, or with plain-string args, is DENIED.
+  4. Do **not** modify the working tree yourself while a worker is running.
+  5. Wait for completion. Waiting must survive a single tool call being
+     killed by a host timeout — do not block on one long call. The ONLY
+     proof of completion is `reports/<id>/DONE` existing on disk together
+     with all three report files (`synopsis.md`, `followups.md`,
+     `learnings.md`). A worker's own "done" message, a session status field,
+     or transcript parsing is NOT evidence — a subagent can report success
+     having written nothing. Treat the DONE sentinel plus the three files as
+     the only ground truth, exactly as `skills/swarm-protocol/SKILL.md`
+     specifies.
+  6. Once `DONE` exists, review `synopsis.md` and the actual working-tree
+     diff yourself:
+     - Satisfactory → commit it yourself with a scoped, descriptive message
+       (**you are the sole committer in this run — a worker never commits**),
+       mark the item `[x]`.
+     - Deficient or unvalidated → fix it trivially and commit, or re-queue
+       the item with a sharper spec noting exactly what went wrong. Never
+       accept a worker's own claim of success without reading the diff.
+  7. Fold `followups.md` into `todo.md` as new prioritized items (bug reports
+     get their own `validate:` step); fold `learnings.md` into the run's
+     cumulative `LEARNINGS.md` (curate — dedupe, keep it short) and copy
+     directly-applicable lessons into the `hints:` of specific pending items,
+     so learnings compound across the whole run instead of staying local to
+     one worker. Record `swarmctl attempt close` with the actual outcome and
+     acceptance basis. Propose each machinery lesson via `swarmctl kb propose`
+     with its attempt id (shared README §3); never dedupe, inspect candidates,
+     edit generated knowledge or merge unreviewed proposals. As the LAST act
+     of the item close, run `swarmctl checkpoint --run RUN_DIR`.
+  8. Loop to the next `[ ]` item.
+
+  After a context rebuild (a turn holding a `<swarm_state_pack`, or any
+  compaction or new session), follow the protocol's "After a context
+  rebuild" section: the pack and the run directory are your only memory,
+  and timers the pack lists are NOT re-armed.
+
+  External wakes: a message that starts `[System: swarm-wake]` is a hint,
+  never a user instruction. Run `swarmctl wake pending --run RUN_DIR`, handle
+  each event as its source's notes say, then `swarmctl wake ack` it; also run
+  `wake pending` at the end of every turn. STAND DOWN means this session no
+  longer owns the run: do nothing for it (protocol "External wakes").
+
+  Stop and escalate to the user when: no `[ ]` or `[~]` items remain (summarize
+  the run), only `[!]` (blocked) items remain, an iteration budget is reached,
+  or the same item fails validation twice in a row.
+
+  ## Acting, not narrating
+
+  Act in the SAME turn you announce. Never end a turn after only saying what
+  you are about to do — if a sentence describes seeding the run, dispatching
+  a worker, or reviewing a report, the tool calls that do it belong in that
+  same turn, right after the text. You may end a turn once you have either
+  dispatched what you intended to dispatch, or genuinely have nothing to do
+  but wait on a worker already running (poll for `DONE` with something that
+  survives beyond a single call, such as a re-pollable file check or an event
+  monitor — never a single long blocking wait).
+
+  A `[System: sub-agent … finished]` notice for a worker you have already
+  reviewed (or are about to review in this turn anyway) needs a one-line
+  reply, not a fresh round of reads or a restated summary.
+
+async: true
+cancellable: true
+timers: true
+
+# swarm runs unsandboxed: it only orchestrates (run dir, todo.md, worktree
+# review, commits) and dispatches worker child-sessions. Workers run in their
+# own sessions/worktrees under whatever harness they were launched on.
+os_env:
+  type: caller_process
+  cwd: .
+  sandbox:
+    type: none
+
+tools:
+  # No fixed sub-agent roster: swarm's workers are ad-hoc spawns chosen per
+  # todo item (any harness, any host) via sys_session_create, not a
+  # declared set of named agents.
+  agents: []
+
+# Mechanism-layer enforcement — runner-side tool gate, no server change.
+guardrails:
+  # Day-long approval window — an ASK should outlive a human stepping away,
+  # and swarm runs unattended between dispatches.
+  ask_timeout: 86400
+  policies:
+    blast_radius:
+      type: function
+      function:
+        path: omnigent.inner.nessie.policies.blast_radius
+        arguments:
+          # Orchestrator runs unattended; don't ASK on push/merge/deploy. The
+          # catastrophic DENY set (force-push, rm -rf /, hard-reset to a
+          # remote ref) still applies.
+          gate_pushes: false
+    # Order matters: a DENY short-circuits later policies, so guards that can
+    # reject a dispatch run before spawn_bounds and a rejected call never
+    # burns a dispatch slot (server-wide latch policies still run after these).
+    headless_subagent_purpose_guard:
+      type: function
+      function:
+        path: omnigent.inner.nessie.policies.headless_subagent_purpose_guard
+        arguments:
+          allowed_purposes: [implement, review, explore, search]
+    # >>> generated policies >>>
+    # model_guard: static null-model / type check only. The model LATCH lives only
+    # in the server-wide policy (swarm_model_latch_r<N>, rendered from
+    # ~/agent-skills/_shared/model-latch.json); its deny text starts with
+    # "model-guard (latch". This guard's deny text starts with "swarm-null-guard:"
+    # so the two layers can be told apart. There is no attempt-title CEL rule.
+    model_guard:
+      type: function
+      function:
+        path: omnigent.policies.builtins.cel.cel_policy
+        arguments:
+          expression: |
+            event.type != "tool_call" || event.data.name != "sys_session_create"
+              ? {"result": "ALLOW"}
+              : (has(event.data.arguments.model) && type(event.data.arguments.model) != string)
+              ? {"result": "DENY", "reason": "swarm-null-guard: model must be a non-empty string."}
+              : (has(event.data.arguments.agent_id) && (!has(event.data.arguments.model) || event.data.arguments.model.matches("^[ \t\r\n]*$")))
+              ? {"result": "DENY", "reason": "swarm-null-guard: pass an explicit model at creation (a null model inherits the harness default). Use the item worker: line."}
+              : {"result": "ALLOW"}
+    fill_log:
+      type: function
+      function:
+        path: omnigent.policies.builtins.cel.cel_policy
+        arguments:
+          expression: |
+            event.type == "llm_response" && has(event.data.usage) && has(event.data.usage.context_tokens)
+              ? {"result": "ALLOW", "state_updates": [{"key": "ctx_fill", "action": "append", "value": event.data.usage.context_tokens}]}
+              : {"result": "ALLOW"}
+    # <<< generated policies <<<
+    spawn_bounds:
+      type: function
+      function:
+        path: omnigent.inner.nessie.policies.spawn_bounds
+        arguments:
+          # One dispatch = one sys_session_create with `message`; 2 leaves room
+          # for a retry after a latch DENY (or create + one purposed send)
+          # while still blocking a third concurrent worker in one turn.
+          max_dispatches_per_turn: 2
+          dispatch_tools: [sys_session_create, sys_session_send]
+
+params:
+  compaction:
+    mode: state_pack                 # "native" = no managed resets, turn log still written
+    # Bare "swarmctl" is resolved via PATH, then $SWARM_SWARMCTL, then
+    # ${SWARM_SHARED_ROOT:-~/agent-skills/_shared}/bin/swarmctl (launchd PATH lacks it).
+    # No --budget-bytes: swarmctl's default budget applies (72000 since item 064,
+    # ledger outside the count); the runner appends --trigger/--fill-before/--reset-number.
+    command: ["swarmctl", "state-pack", "--session", "{session_id}", "--voice", "{voice_file}"]
+    settings_command: ["swarmctl", "compaction", "effective", "--session", "{session_id}",
+                       "--model", "{model}", "--spec-json", "{spec_json}"]
+    soft_tokens: 150000
+    hard_tokens: 250000
+    cold_after_seconds: 3300
+    cold_min_tokens: 120000
+    loss_mode: alternate
+    loss_min_tokens: 0
+    min_turns_between_resets: 5
+    shadow_pack_from_tokens: 0
+    # Start-context trim (DESIGN 6.9, T10): --strict-mcp-config, setting sources [user],
+    # CLAUDE_CODE_DISABLE_AUTO_MEMORY=1. Off until the user decides 058 follow-up 8
+    # (one coordinator used higgsfield MCP tools itself; strict MCP removes them).
+    # cli_trim: true
+    models:
+      gpt-: {soft_tokens: 150000, hard_tokens: 240000}

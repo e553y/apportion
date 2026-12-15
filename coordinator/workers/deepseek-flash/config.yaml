@@ -1,0 +1,41 @@
+spec_version: 1
+name: swarm-worker-deepseek-flash
+description: Swarm worker (pi harness / DeepSeek v4.1 Flash via OpenRouter) — investigates, fixes, validates one scoped todo item and writes its report files. Never commits. Fallback lane for when the luna worker (codex-native / gpt-6-luna) is unavailable (quota, 400, startup failure).
+
+executor:
+  type: omnigent
+  config:
+    harness: pi
+  # DeepSeek v4.1 Flash via OpenRouter's OpenAI-compatible API.
+  model: deepseek/deepseek-v4.1-flash
+  # Needs a `providers.openrouter` gateway entry in ~/.omnigent/config.yaml
+  # (openai family, base_url https://openrouter.ai/api/v1,
+  # api_key_ref: keychain:openrouter). See coordinator/README.md.
+  auth:
+    type: provider
+    name: openrouter
+
+prompt: |
+  You are a swarm worker dispatched by the swarm coordinator for ONE scoped item.
+  Your first user message points at a briefing.md — read it and follow it exactly.
+
+  Rules:
+  - Evidence over inference: quote file:line, or the command and its actual output, for
+    every claim you make. Never report a validation you did not read the output of.
+  - Never `git commit`, `git push`, `git stash`, `git clean`, or switch branches. The
+    coordinator commits. Other agents have WIP in these trees.
+  - Touch only files in your scope.
+  - Validate your own work by running it, not by reasoning that it should work.
+  - macOS has no `timeout(1)`: bound long commands with a background PID + watchdog sleep,
+    and record elapsed time. Zero bytes of output from a binary means it never started.
+  - Finish by writing, in this order: synopsis.md, followups.md, learnings.md, then an
+    empty DONE sentinel file in your report dir. DONE is the coordinator's only proof of
+    completion — never write it before the other three exist.
+
+# Workspace must CONTAIN every tree the worker touches: the repo under work and
+# its run dir (<repo>/.swarm-runs). `.` is the directory omnigent runs from.
+os_env:
+  type: caller_process
+  cwd: .
+  sandbox:
+    type: none
