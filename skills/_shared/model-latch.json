@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "revision": 2,
+  "published_at": "2026-11-12",
+  "owner": "operator. Grow-only: an entry is added only when the operator says a model is never wanted again. Removing one needs the operator's explicit words (swarmctl guard render --unlatch-ok).",
+  "criteria": "Latch a model only if ALL hold: (1) a newer version of the SAME family exists on the SAME harness, (2) it is no more expensive, (3) it is at least as good, (4) the operator has said there is no reason to use the older one. Anything less certain stays a registry 'superseded' row, which is advice, not a block.",
+  "match_semantics": "Case-insensitive regex with model/version boundaries; provider prefixes and effort suffixes match.",
+  "latched": [
+    {
+      "id": "gpt-5.6-luna",
+      "match": "(^|[^0-9a-z])gpt-5\\.6-luna($|[^0-9.])",
+      "use": "gpt-6-luna",
+      "basis": "operator policy: a newer same-family model on the same harness is no more expensive and at least as good"
+    },
+    {
+      "id": "gpt-5.6-sol",
+      "match": "(^|[^0-9a-z])gpt-5\\.6-sol($|[^0-9.])",
+      "use": "gpt-6.1-sol",
+      "basis": "operator policy: a newer same-family model on the same harness is no more expensive and at least as good"
+    },
+    {
+      "id": "claude-opus-<5.5",
+      "match": "(^|[^0-9a-z])claude-opus-([0-4](-[0-9]+)?|5(-[0-4])?)($|[^0-9-])",
+      "use": "claude-opus-5-5",
+      "basis": "operator policy: a newer same-family model on the same harness is no more expensive and at least as good"
+    },
+    {
+      "id": "gpt-6-sol",
+      "match": "(^|[^0-9a-z])gpt-6-sol($|[^0-9.])",
+      "use": "gpt-6.1-sol",
+      "basis": "operator policy: a newer same-family model on the same harness is no more expensive and at least as good"
+    },
+    {
+      "id": "gpt-5.6-terra",
+      "match": "(^|[^0-9a-z])gpt-5\\.6-terra($|[^0-9.])",
+      "use": "gpt-6.1-terra",
+      "basis": "operator policy: a newer same-family model on the same harness is no more expensive and at least as good"
+    },
+    {
+      "id": "claude-sonnet-5",
+      "match": "(^|[^0-9a-z])claude-sonnet-5($|[^0-9-])",
+      "use": "claude-sonnet-5-5",
+      "basis": "operator policy: a newer same-family model on the same harness is no more expensive and at least as good"
+    },
+    {
+      "id": "claude-haiku-4-5",
+      "match": "(^|[^0-9a-z])claude-haiku-4-5($|[^0-9-])",
+      "use": "claude-haiku-5-5",
+      "basis": "operator policy: a newer same-family model on the same harness is no more expensive and at least as good"
+    }
+  ],
+  "not_latched_pending_user": [],
+  "revisions": [
+    {
+      "revision": 1,
+      "date": "2026-11-12",
+      "change": "initial latch"
+    },
+    {
+      "revision": 2,
+      "date": "2026-11-12",
+      "change": "added older Sol, Terra, Sonnet and Haiku entries"
+    }
+  ]
+}

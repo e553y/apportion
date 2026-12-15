@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+"""Park swarm decision cards in the Omnigent inbox and relay their answers."""
+
+import argparse
+import fcntl
+import http.client
+import importlib.util
+import ipaddress
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import urlencode, urlsplit
+from pathlib import Path
+
+MODULE_PATH = Path(__file__).resolve().with_name("swarm_cards.py")
+spec = importlib.util.spec_from_file_location("swarm_cards", MODULE_PATH)
+cards = importlib.util.module_from_spec(spec)
+# The file-path import also works when Python runs the CLI in isolated mode.
+sys.dont_write_bytecode = True
+spec.loader.exec_module(cards)
+
+
+def check(paths):
+    failed = False
+    for path in paths:
+        try:
+            text = cards.read_card(path)
+        except cards.Bad as error:
+            print("%s\n    %s" % (repr(path.name), error))
+            failed = True
+            continue
+        flags, title, _, sections = cards.check(text, path.stem)
+        # Closed cards still pass the format check. Parking refuses them separately.
+        failed |= any(flag not in cards.CLOSED_FLAGS for flag in flags)
+        print(
+            "%s  sha %s  shown %4d chars  %s"
+            % (
+                repr(path.name),
+                cards.sha8(text),
+                len(cards.shown_body(title, sections)),
+                "OK" if not flags else "",
+            )
+        )
+        for flag in flags:
+            print("    " + flag)
+    return int(failed)
+
+
+def show(path):
+    try:
+        request, parked = cards.payload(path, cards.run_key(path.parent.parent))
+    except cards.Bad as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    print(request["policy_name"])
+    if "ask_user_question" in request:
+        for control, question in zip(
+            parked["controls"], request["ask_user_question"]["questions"]
+        ):
+            print("Control %s (%s)" % (control["id"], control["kind"]))
+            print("\n".join(cards.quote_lines(question["question"])))
+            for option in question["options"]:
+                print("\n".join(cards.quote_lines(option["label"])))
+                if option["description"]:
+                    print("\n".join(cards.quote_lines(option["description"])))
+    else:
+        print("Control q1 (approve)")
+        print("\n".join(cards.quote_lines(request["message"])))
+        print("\n".join(cards.quote_lines(request["content_preview"])))
+    return 0
+
+
+PASS_SECONDS = 30
+RETRY_SECONDS = 10
+PARK_TIMEOUT = 23 * 3600
+MAX_PARKED = 60
+API_ERRORS = (OSError, http.client.HTTPException, ValueError, cards.Bad)
+
+
+DELIVERY_ERRORS = API_ERRORS + (subprocess.SubprocessError,)
+
+
+def api_address(value):
+    url = urlsplit(value)
+    host = url.hostname
+    if host == "localhost":
+        host = "127.0.0.1"
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    if (
+        not loopback
+        or url.scheme != "http"
+        or url.username is not None
+        or url.path not in ("", "/")
+        or url.query
+        or url.fragment
+    ):
+        raise cards.Bad("DESK_API must be an HTTP loopback origin")
+    return host, url.port
+
+
+def response_json(connection):
+    with connection.getresponse() as response:
+        if response.status not in range(200, 300):
+            raise cards.Bad("Omnigent HTTP %d" % response.status)
+        raw = response.read()
+    return json.loads(raw) if raw else None
+
+
+def get(address, route):
+    with_connection = http.client.HTTPConnection(*address, timeout=5)
+    try:
+        with_connection.request("GET", route)
+        return response_json(with_connection)
+    finally:
+        with_connection.close()
+
+
+def pages(address, route, **params):
+    after = None
+    while True:
+        query = {**params, "limit": 1000}
+        if after:
+            query["after"] = after
+        page = get(address, route + "?" + urlencode(query))
+        yield from page["data"]
+        if not page["has_more"]:
+            return
+        cursor = page.get("last_id")
+        if not cursor or cursor == after:
+            raise cards.Bad("Omnigent pagination did not advance")
+        after = cursor
+
+
+def create_holder(address, run, run_key):
+    agent = next(
+        (row["id"] for row in pages(address, "/v1/agents") if row["name"] == "swarm"), None
+    )
+    if agent is None:
+        raise cards.Bad("Omnigent has no swarm agent")
+    value = {
+        "agent_id": agent,
+        "title": "Decisions · " + run.name,
+        "initial_items": [],
+        "labels": {"swarm.desk": run_key},
+    }
+    connection = http.client.HTTPConnection(*address, timeout=5)
+    try:
+        connection.request(
+            "POST", "/v1/sessions", json.dumps(value), {"Content-Type": "application/json"}
+        )
+        return response_json(connection)["id"]
+    finally:
+        connection.close()
+
+
+def park(address, holder, pending):
+    connection = http.client.HTTPConnection(*address, timeout=5)
+    try:
+        connection.connect()
+        with pending.lock:
+            if pending.cancelled:
+                return
+            pending.socket = connection.sock
+        route = session_route(holder) + "/hooks/native-permission-request"
+        connection.request(
+            "POST", route, json.dumps(pending.request), {"Content-Type": "application/json"}
+        )
+        pending.socket.settimeout(PARK_TIMEOUT)
+        pending.verdict = response_json(connection)
+    except API_ERRORS as error:
+        pending.error = str(error)
+    finally:
+        connection.close()
+        pending.done = True
+        pending.wake.set()
+
+
+class Pending:
+    def __init__(self, address, holder, candidate, wake):
+        self.request, self.record = candidate
+        self.holder = holder
+        self.wake = wake
+        self.lock = threading.Lock()
+        self.socket = None
+        self.cancelled = False
+        self.done = False
+        self.verdict = None
+        self.error = None
+        threading.Thread(target=park, args=(address, holder, self), daemon=True).start()
+
+    def close(self):
+        with self.lock:
+            self.cancelled = True
+            if self.socket is not None and not self.done:
+                try:
+                    self.socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
+def session_route(holder):
+    if not holder or not all(
+        char.isascii() and (char.isalnum() or char in "_-") for char in holder
+    ):
+        raise cards.Bad("invalid Omnigent holder session id")
+    return "/v1/sessions/" + holder
+
+
+def json_lines(path):
+    try:
+        with path.open(encoding="utf-8") as file:
+            for line in file:
+                try:
+                    value = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(value, dict):
+                    yield value
+    except FileNotFoundError:
+        pass
+
+
+def participating_runs(root):
+    registry = {}
+    for row in json_lines(root / "wake/runs.jsonl"):
+        run = row.get("run_dir")
+        if isinstance(run, str) and Path(run).is_absolute():
+            registry[Path(run).resolve()] = row.get("action") != "remove"
+    return [
+        run
+        for run, active in registry.items()
+        if active and (run / "wake/sources/decisions.json").is_file()
+    ]
+
+
+def answer_paths(run):
+    directory = run / "decisions/answers"
+    if directory.resolve() == directory:
+        return sorted(
+            path
+            for path in directory.glob("a-*.md")
+            if cards.ANSWER_KEY_RE.fullmatch(path.stem)
+            and not path.is_symlink()
+            and path.is_file()
+        )
+    return []
+
+
+def wake_record(run, key, folder="events"):
+    return run / "wake" / folder / "decisions" / (key + ".json")
+
+
+def emit(run, path):
+    event = cards.answer_event(path)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="ascii") as data:
+        json.dump(event, data, sort_keys=True)
+        data.flush()
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(MODULE_PATH.with_name("swarmctl")),
+                "wake",
+                "emit",
+                "--run",
+                str(run),
+                "--source",
+                "decisions",
+                "--key",
+                path.stem,
+                "--data",
+                data.name,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    print((result.stdout + result.stderr).strip(), flush=True)
+    if result.returncode:
+        raise cards.Bad("wake emit exited %d" % result.returncode)
+
+
+def read_counters(path):
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(state, dict):
+        raise cards.Bad("invalid desk counters")
+    return state
+
+
+def write_counters(path, state):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
+        temp = Path(file.name)
+        try:
+            json.dump(state, file, sort_keys=True)
+            file.flush()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def card_key(record):
+    return record["run_key"] + "/" + record["id"]
+
+
+def base_id(record):
+    return record["elicitation_id"].rsplit("-", 1)[0]
+
+
+def catalog(runs, counters):
+    ready, skipped = {}, {}
+    for run in runs:
+        saved = {path.stem.rsplit("-", 1)[0] for path in answer_paths(run)}
+        run_key = cards.run_key(run)
+        for path in sorted((run / "decisions").glob("*.md")):
+            try:
+                request, record = cards.payload(path, run_key)
+            except cards.Bad as error:
+                skipped[path] = str(error)
+                continue
+            if "a-%s-%s" % (record["id"], record["fingerprint"]) in saved:
+                skipped[path] = "answer saved for this fingerprint"
+                continue
+            count = counters.get(card_key(record), {})
+            if count.get("base") == base_id(record):
+                elicitation_id = "%s-%d" % (count["base"], count["n"])
+                request["elicitation_id"] = record["elicitation_id"] = elicitation_id
+            ready[path] = (request, record)
+    oldest = sorted(ready, key=lambda path: (ready[path][1]["asked"], path))
+    for path in oldest[MAX_PARKED:]:
+        skipped[path] = "waiting for space (60-card limit)"
+    return {path: ready[path] for path in oldest[:MAX_PARKED]}, skipped
+
+
+class Desk:
+    def __init__(self):
+        self.address = api_address(os.environ.get("DESK_API", "http://127.0.0.1:6767"))
+        self.root = Path(
+            os.environ.get("SWARM_SHARED_ROOT") or Path.home() / "agent-skills/_shared"
+        )
+        if not self.root.is_absolute():
+            raise cards.Bad("SWARM_SHARED_ROOT must be absolute")
+        self.counters_path = self.root / "desk/counters.json"
+        self.counters = {}
+        self.pending = {}
+        self.retry = {}
+        self.wake = threading.Event()
+
+    def holders(self):
+        holders = {}
+        for row in pages(self.address, "/v1/sessions", agent_name="swarm", kind="any"):
+            key = (row.get("labels") or {}).get("swarm.desk")
+            if key and key not in holders:
+                holders[key] = row["id"]
+        return holders
+
+    def bound_sessions(self):
+        return {row.get("session_id") for row in json_lines(self.root / "outcomes/bindings.jsonl")}
+
+    def holder_details(self, holder, bound):
+        if holder in bound:
+            raise cards.Bad("holder is a bound coordinator session")
+        detail = get(self.address, session_route(holder) + "?include_items=false")
+        if any(detail.get(key) for key in ("runner_id", "host_id", "parent_session_id")):
+            raise cards.Bad("holder has a runner, host, or parent")
+        return detail
+
+    def remember(self, record, reason, bump=False):
+        key = card_key(record)
+        base, _, number = record["elicitation_id"].rpartition("-")
+        self.counters[key] = {"base": base, "n": int(number) + int(bump), "reason": reason}
+        write_counters(self.counters_path, self.counters)
+        print("%s %s" % (key, reason), flush=True)
+
+    def recover(self, runs):
+        for run in runs:
+            for path in answer_paths(run):
+                if not wake_record(run, path.stem).exists():
+                    self.deliver(run, path)
+
+    @staticmethod
+    def deliver(run, path):
+        try:
+            emit(run, path)
+        except DELIVERY_ERRORS as error:
+            print("%s saved, not yet on the wake queue (%s)" % (path.stem, error), flush=True)
+
+    def finish(self, path, pending):
+        record, verdict = pending.record, pending.verdict
+        if not verdict:
+            return pending.error or "empty reply"
+        try:
+            key, text = cards.answer(record, path, verdict)
+        except cards.Bad as error:
+            self.remember(record, str(error), bump=str(error) != cards.CHANGED)
+            return None
+        run = path.parent.parent
+        try:
+            saved = cards.save_answer(run, key, text)
+        except API_ERRORS as error:
+            return str(error)
+        if os.environ.get("_DESK_TEST_EXIT_AFTER_SAVE") == "1":
+            os._exit(86)
+        self.deliver(run, saved)
+        return None
+
+    def reconcile(self, runs):
+        self.recover(runs)
+        bound = self.bound_sessions()
+        participating = set(runs)
+        for path, pending in list(self.pending.items()):
+            run = path.parent.parent
+            if (
+                run not in participating
+                or not (run / "wake/sources/decisions.json").is_file()
+                or pending.holder in bound
+            ):
+                pending.close()
+                del self.pending[path]
+            elif pending.done:
+                del self.pending[path]
+                reason = self.finish(path, pending)
+                if reason is not None:
+                    self.remember(pending.record, reason)
+                    self.retry[pending.record["elicitation_id"]] = time.monotonic() + RETRY_SECONDS
+
+        ready, _ = catalog(runs, self.counters)
+        for path, pending in list(self.pending.items()):
+            if (
+                path not in ready
+                or ready[path][0]["elicitation_id"] != pending.request["elicitation_id"]
+            ):
+                pending.close()
+                del self.pending[path]
+
+        now = time.monotonic()
+        self.retry = {key: deadline for key, deadline in self.retry.items() if deadline > now}
+        missing = {
+            path: candidate
+            for path, candidate in ready.items()
+            if path not in self.pending and candidate[0]["elicitation_id"] not in self.retry
+        }
+        if not missing:
+            return
+        holders = self.holders()
+        checked = {}
+        for path, candidate in missing.items():
+            run = path.parent.parent
+            key = candidate[1]["run_key"]
+            if key not in checked:
+                try:
+                    holder = holders.get(key) or create_holder(self.address, run, key)
+                    self.holder_details(holder, bound)
+                    checked[key] = holder
+                except API_ERRORS as error:
+                    checked[key] = None
+                    print("%s holder unavailable (%s)" % (key, error), flush=True)
+            if checked[key]:
+                self.pending[path] = Pending(self.address, checked[key], candidate, self.wake)
+
+    @staticmethod
+    def stop(*_):
+        raise KeyboardInterrupt
+
+    def run(self):
+        self.counters_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.counters_path.with_name("run.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise cards.Bad("decision desk is already running") from None
+            self.counters = read_counters(self.counters_path)
+            signal.signal(signal.SIGTERM, self.stop)
+            try:
+                while True:
+                    self.wake.clear()
+                    try:
+                        self.reconcile(participating_runs(self.root))
+                    except API_ERRORS as error:
+                        print("desk pass failed: %s" % error, flush=True)
+                    now = time.monotonic()
+                    deadline = min(self.retry.values(), default=now + PASS_SECONDS)
+                    self.wake.wait(min(PASS_SECONDS, max(0, deadline - now)))
+            except KeyboardInterrupt:
+                pass
+            finally:
+                for pending in self.pending.values():
+                    pending.close()
+        return 0
+
+    def status(self):
+        self.counters = read_counters(self.counters_path)
+        runs = participating_runs(self.root)
+        ready, skipped = catalog(runs, self.counters)
+        bound = self.bound_sessions()
+        try:
+            holders = self.holders() if runs else {}
+            offline = None
+        except API_ERRORS as error:
+            holders = {}
+            offline = str(error)
+        for run in runs:
+            key = cards.run_key(run)
+            holder = holders.get(key)
+            print("%r holder %s" % (run.name, holder or "—"))
+            pending_ids = set()
+            unavailable = offline
+            if holder:
+                try:
+                    detail = self.holder_details(holder, bound)
+                    pending_ids = {
+                        item["elicitation_id"] for item in detail["pending_elicitations"]
+                    }
+                except API_ERRORS as error:
+                    unavailable = str(error)
+            if unavailable:
+                print("  holder unavailable: " + unavailable)
+            for path, (request, record) in ready.items():
+                if path.parent.parent != run:
+                    continue
+                current = request["elicitation_id"] in pending_ids
+                print("  %s %s" % (path.stem, "parked" if current else "waiting to park"))
+                counter = self.counters.get(card_key(record), {})
+                if counter.get("base") == base_id(record) and counter.get("reason"):
+                    print("    last refusal: " + counter["reason"])
+            for path, reason in skipped.items():
+                if path.parent.parent == run:
+                    print("  %r %s" % (path.stem, reason))
+            for path in answer_paths(run):
+                if path.stat().st_mtime < time.time() - 86400:
+                    continue
+                state = "saved, not yet on the wake queue"
+                if wake_record(run, path.stem, "acks").is_file():
+                    state = "acked"
+                elif wake_record(run, path.stem).is_file():
+                    state = "delivered"
+                print("  %s %s" % (path.stem, state))
+        return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    check_command = commands.add_parser("check", help="validate one or more cards")
+    check_command.add_argument("cards", nargs="+", type=Path)
+    show_command = commands.add_parser("show", help="preview a card as drawn in the inbox")
+    show_command.add_argument("card", type=Path)
+    commands.add_parser("run", help="keep open cards parked in the inbox")
+    commands.add_parser("status", help="show parked cards and recent answers")
+    args = parser.parse_args(argv)
+    if args.command == "check":
+        return check(args.cards)
+    if args.command == "show":
+        return show(args.card)
+    try:
+        desk = Desk()
+        return desk.run() if args.command == "run" else desk.status()
+    except (cards.Bad, OSError, ValueError, http.client.HTTPException) as error:
+        print(str(error), file=sys.stderr)
+        return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main())

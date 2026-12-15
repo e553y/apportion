@@ -1,0 +1,940 @@
+#!/usr/bin/env python3
+"""restartctl - request, track, cancel, tick, and close Omnigent restarts (stdlib, py>=3.9)."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib import error as urlerror, parse as urlparse, request as urlrequest
+
+try:
+    from zoneinfo import ZoneInfo
+    PST_TZ = ZoneInfo("America/Los_Angeles")
+except Exception:
+    PST_TZ = timezone(timedelta(hours=-8))
+
+MAX_WHY_CHARS, MAX_REQUEST_BYTES, MAX_INPUT_FILE_BYTES = 400, 4096, 65536
+DEFAULT_EXPIRY_HOURS, DEFAULT_MIN_GAP_HOURS = 6.0, 2.0
+OPEN_ATTEMPT_HOURS, WAKE_STALE_S = 4.0, 300.0
+SIGTERM_WAIT_S, SIGKILL_WAIT_S, POST_KICKSTART_WAIT_S = 20.0, 5.0, 20.0
+RETRY_KICKSTART_S, START_ALERT_S, RESUME_ALERT_S = 300.0, 600.0, 1200.0
+MAX_WAKE_DATA_BYTES, MAX_STOP_TRIES, MAX_KICKSTARTS, MAX_SESSION_PAGES = 900, 3, 2, 200
+
+LIVE_LABEL, LIVE_PORT = "ai.omnigent.host", 6767
+SCRATCH_LABELS = frozenset(("scratch.omnigent.host", "test.scratch.host"))
+BUSY_STATUSES = frozenset(("running", "waiting", "launching"))
+OPEN_STATES = frozenset(("waiting", "stopping", "starting", "up"))
+CLOSABLE_STATES = frozenset(("up", "refused", "expired"))
+EVENT_TO_STATE = {
+    "requested": "waiting", "stopping": "stopping", "starting": "starting", "up": "up",
+    "done": "done", "cancelled": "cancelled", "refused": "refused", "expired": "expired", "closed": "closed",
+}
+# Rows only a tick writes; the newest one is "last tick" in status.
+TICK_EVENTS = frozenset((
+    "tick", "tick_ok", "installed", "stopping", "starting", "up", "refused", "expired",
+    "alert", "notice", "error", "kickstart", "stop_failed",
+))
+IMPORT_CHECK = "import omnigent.host.service_entry, omnigent.runner.app, omnigent.runner.state_reset"
+_NO_PROXY_OPENER = urlrequest.build_opener(urlrequest.ProxyHandler({}))
+
+
+class Fail(Exception):
+    """A refusal with a message: printed to stderr by the manager commands, logged by tick."""
+
+
+def die(msg):
+    raise Fail(msg)
+
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def fmt_utc(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fmt_pst(dt):
+    return dt.astimezone(PST_TZ).strftime("%Y-%m-%d %H:%M %Z")
+
+
+def parse_utc(text):
+    if not isinstance(text, str):
+        return None
+    try:
+        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def seconds_since(now_dt, ts_text):
+    dt = parse_utc(ts_text)
+    return (now_dt - dt).total_seconds() if dt else 0.0
+
+
+def norm_session(value):
+    cleaned = re.sub(r"[^0-9a-fA-F]", "", value or "").lower()
+    return cleaned if len(cleaned) == 32 else None
+
+
+def _is_under(path, root):
+    try:
+        Path(path).expanduser().resolve().relative_to(Path(root).expanduser().resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def shared_root():
+    raw = os.environ.get("SWARM_SHARED_ROOT") or str(Path.home() / "agent-skills" / "_shared")
+    if not os.path.isabs(raw):
+        die("SWARM_SHARED_ROOT must be absolute")
+    return Path(raw)
+
+
+def find_swarmctl(sroot):
+    return next((p for p in (Path(__file__).resolve().with_name("swarmctl"), sroot / "bin" / "swarmctl") if p.is_file()), None)
+
+
+def read_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+    except (OSError, ValueError) as exc:
+        die("invalid JSON in %s: %s" % (path, exc))
+
+
+def write_atomic_bytes(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name("%s.tmp.%d" % (path.name, os.getpid()))
+    with tmp.open("wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+    dir_fd = os.open(str(path.parent), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def append_log(rdir, record):
+    log_path = rdir / "log.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    line = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(str(log_path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        if os.write(fd, line) != len(line):
+            raise OSError("short log write")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def log_event(rdir, event, req_id=None, **fields):
+    record = dict(fields, ts=fmt_utc(utc_now()), event=event)
+    if req_id is not None:
+        record["id"] = req_id
+    append_log(rdir, record)
+    return record["ts"]
+
+
+@contextmanager
+def hold_lock(rdir):
+    rdir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(rdir / ".lock"), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def load_config(rdir):
+    cfg = read_json(rdir / "config.json", None)
+    if not isinstance(cfg, dict):
+        die("missing or invalid config.json at %s" % (rdir / "config.json"))
+    manager_run = cfg.get("manager_run")
+    if not isinstance(manager_run, str) or not os.path.isabs(manager_run):
+        die("config.json must set an absolute manager_run path")
+    return cfg, Path(manager_run).resolve()
+
+
+def bound_session(run_path):
+    try:
+        coord = json.loads((Path(run_path) / "coordinator.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return norm_session(coord.get("session_id")) if isinstance(coord, dict) else None
+
+
+def check_bound_session(run_path):
+    env_raw = os.environ.get("OMNIGENT_SESSION_ID")
+    if not env_raw:
+        die("OMNIGENT_SESSION_ID is not set (refusing unfenced call)")
+    env_sess = norm_session(env_raw)
+    if not env_sess:
+        die("OMNIGENT_SESSION_ID is not a valid 32-hex session id")
+    bound = bound_session(run_path)
+    if not bound:
+        die("run %s has no bound coordinator.json" % run_path)
+    if env_sess != bound:
+        die("session %s is not the bound coordinator for %s" % (env_sess, run_path))
+    return env_sess
+
+
+def load_log(rdir):
+    """Replay log.jsonl into (requests by id, ts of the last tick, meta)."""
+    log_path = rdir / "log.jsonl"
+    requests, last_tick, meta = {}, None, {"installed": False, "restart_ts": {}}
+    if not log_path.exists():
+        return requests, last_tick, meta
+    try:
+        lines = log_path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        die("cannot read %s: %s" % (log_path, exc))
+    for lineno, raw in enumerate(lines, 1):
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            row = None
+        if not isinstance(row, dict):
+            die("corrupt JSON in %s line %d" % (log_path, lineno))
+        ev, ts, req_id = row.get("event"), row.get("ts"), row.get("id")
+        if ev == "installed":
+            meta["installed"] = True
+        if ev in TICK_EVENTS and isinstance(ts, str):
+            last_tick = ts
+        if not isinstance(req_id, str):
+            continue
+        if ev in EVENT_TO_STATE:
+            e = requests.setdefault(req_id, {"id": req_id, "quiet_count": 0, "stop_tries": 0,
+                                             "kickstart_count": 0, "alerts": set(), "notices": set()})
+            e["state"] = EVENT_TO_STATE[ev]
+            e[ev + "_ts"] = ts
+            for key in ("reason", "run", "session", "sha256", "expires", "old_pid", "old_lstart", "new_pid", "checks"):
+                if row.get(key) is not None:
+                    e[key] = row[key]
+            if ev in ("up", "done") and isinstance(ts, str):
+                meta["restart_ts"][req_id] = ts
+        e = requests.get(req_id)
+        if e is None:
+            continue
+        if ev == "tick" and "quiet_count" in row:
+            e["quiet_count"] = int(row.get("quiet_count") or 0)
+        elif ev == "stop_failed":
+            e["stop_tries"] += 1
+        elif ev in ("starting", "kickstart"):
+            e["kickstart_count"] += 1
+            e.setdefault("first_kickstart_ts", ts)
+        elif ev in ("alert", "notice") and isinstance(row.get("kind"), str):
+            e[ev + "s"].add(row["kind"])
+    return requests, last_tick, meta
+
+
+def open_requests(requests):
+    return [e for e in requests.values() if e["state"] in OPEN_STATES]
+
+
+def read_input_file(path_str, flag_name, as_lines=False):
+    if not path_str:
+        die("%s is required" % flag_name)
+    path = Path(path_str)
+    if not path.is_file():
+        die("%s not found: %s" % (flag_name, path))
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        die("cannot read %s (%s): %s" % (flag_name, path, exc))
+    if len(raw) > MAX_INPUT_FILE_BYTES:
+        die("%s exceeds maximum input size (%d bytes)" % (flag_name, MAX_INPUT_FILE_BYTES))
+    try:
+        text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError as exc:
+        die("%s is not valid UTF-8: %s" % (flag_name, exc))
+    out = [ln.strip() for ln in text.splitlines() if ln.strip()] if as_lines else text.strip()
+    if not out:
+        die("%s is empty" % flag_name)
+    return out
+
+
+def _owned_request(rdir, req_id, require_id=False):
+    _, manager_run = load_config(rdir)
+    env_sess = check_bound_session(manager_run)
+    requests, _, _ = load_log(rdir)
+    if req_id:
+        entry = requests.get(req_id) or die("unknown request id: %s" % req_id)
+    elif require_id:
+        die("--id is required")
+    else:
+        active = open_requests(requests)
+        entry = active[-1] if active else die("no open request to cancel")
+    req_sess = norm_session(entry.get("session"))
+    if req_sess and req_sess != env_sess:
+        die("session %s does not own request %s" % (env_sess, entry["id"]))
+    return manager_run, env_sess, entry
+
+
+def cmd_request(args, rdir):
+    if not args.run:
+        die("--run is required")
+    cfg, manager_run = load_config(rdir)
+    run_path = Path(args.run).expanduser().resolve()
+    if run_path != manager_run:
+        die("run %s is not manager_run (%s)" % (run_path, manager_run))
+    env_sess = check_bound_session(run_path)
+    requests, _, _ = load_log(rdir)
+    active = open_requests(requests)
+    if active:
+        die("open request %s already exists (state=%s)" % (active[0]["id"], active[0]["state"]))
+    why = read_input_file(args.why_file, "--why-file")
+    if len(why) > MAX_WHY_CHARS:
+        die("why exceeds %d characters (%d)" % (MAX_WHY_CHARS, len(why)))
+    live = read_input_file(args.live_file, "--live-file", as_lines=True)
+    after = read_input_file(args.after_file, "--after-file", as_lines=True)
+    try:
+        expiry_hours = float(cfg.get("expiry_hours", DEFAULT_EXPIRY_HOURS))
+    except (TypeError, ValueError):
+        die("invalid expiry_hours in config.json")
+    if expiry_hours <= 0:
+        die("expiry_hours in config.json must be positive")
+    now_dt = utc_now()
+    base, suffix = now_dt.strftime("r-%Y%m%dT%H%M%SZ"), 2
+    req_id = base
+    while req_id in requests or (rdir / "requests" / (req_id + ".json")).exists():
+        req_id, suffix = "%s-%d" % (base, suffix), suffix + 1
+    requested_ts, expires_ts = fmt_utc(now_dt), fmt_utc(now_dt + timedelta(hours=expiry_hours))
+    payload = {"schema": 1, "id": req_id, "run": str(run_path), "session": env_sess,
+               "requested": requested_ts, "expires": expires_ts, "why": why, "live": live, "after": after}
+    req_bytes = (json.dumps(payload, indent=1, sort_keys=True) + "\n").encode("utf-8")
+    if len(req_bytes) > MAX_REQUEST_BYTES:
+        die("request file exceeds %d bytes (%d)" % (MAX_REQUEST_BYTES, len(req_bytes)))
+    sha = hashlib.sha256(req_bytes).hexdigest()
+    write_atomic_bytes(rdir / "requests" / (req_id + ".json"), req_bytes)
+    append_log(rdir, {"ts": requested_ts, "event": "requested", "id": req_id,
+                      "run": str(run_path), "session": env_sess, "sha256": sha, "expires": expires_ts})
+    print("REQUESTED %s sha=%s expires=%s" % (req_id, sha[:12], expires_ts))
+
+
+def cmd_cancel(args, rdir):
+    _, env_sess, entry = _owned_request(rdir, args.id)
+    if entry["state"] != "waiting":
+        die("cannot cancel request %s in state %s (only waiting requests can be cancelled)" % (entry["id"], entry["state"]))
+    log_event(rdir, "cancelled", entry["id"], session=env_sess)
+    print("CANCELLED %s" % entry["id"])
+
+
+def cmd_done(args, rdir):
+    manager_run, env_sess, entry = _owned_request(rdir, args.id, require_id=True)
+    state = entry["state"]
+    if state not in CLOSABLE_STATES:
+        die("cannot close request %s in state %s (must be up, refused, or expired)" % (entry["id"], state))
+    run_dir = entry.get("run") or str(manager_run)
+    if Path(run_dir).resolve() != manager_run:
+        die("request %s run %s does not match manager_run %s" % (entry["id"], run_dir, manager_run))
+    sw = find_swarmctl(shared_root()) or die("swarmctl not found beside restartctl or under %s" % (shared_root() / "bin"))
+    outcome = "restart done" if state == "up" else ("restart closed (%s)" % state)
+    rc, out, err = run_cmd([sys.executable, "-I", str(sw), "wake", "ack", "--run", str(manager_run),
+                            "--source", "restart", "--key", entry["id"], "--outcome", outcome])
+    if rc != 0:
+        die("wake ack failed for %s (exit %s): %s" % (entry["id"], rc, (err or out).strip()))
+    if state == "up":
+        log_event(rdir, "done", entry["id"], session=env_sess)
+        print("DONE %s" % entry["id"])
+    else:
+        log_event(rdir, "closed", entry["id"], session=env_sess, **{"from": state})
+        print("CLOSED %s (from %s)" % (entry["id"], state))
+
+
+def cmd_status(args, rdir):
+    requests, last_tick, _ = load_log(rdir)
+    if args.id:
+        entry = requests.get(args.id) or die("unknown request id: %s" % args.id)
+    else:
+        entry = (open_requests(requests) or list(requests.values()) or [None])[-1]
+    if not last_tick:
+        age = "never"
+    elif parse_utc(last_tick):
+        age = "%s (%ds ago)" % (last_tick, max(0, int(seconds_since(utc_now(), last_tick))))
+    else:
+        age = "%s (unparseable)" % last_tick
+    if entry is None:
+        print("id: none\nstate: none\nopen: no\nlast_tick: %s" % age)
+        return
+    req_id = entry["id"]
+    print("id: %s\nstate: %s\nopen: %s" % (req_id, entry["state"], "yes" if entry["state"] in OPEN_STATES else "no"))
+    for key, label in (("requested_ts", "requested"), ("expires", "expires")):
+        if entry.get(key):
+            print("%s: %s" % (label, entry[key]))
+    print("last_tick: %s" % age)
+    if entry.get("reason"):
+        print("reason: %s" % entry["reason"])
+    payload, problem = read_request_file(rdir, entry)
+    if problem:
+        print("request_file: %s" % problem)
+        return
+    for field in ("why", "live", "after"):
+        print("%s:" % field)
+        val = payload.get(field, [])
+        for item in (val if isinstance(val, list) else [val]):
+            for ln in str(item).splitlines() or [""]:
+                print("| " + ln)
+
+
+def read_request_file(rdir, entry):
+    """Return (payload, None), or (None, MISSING | SHA_MISMATCH | CORRUPT)."""
+    try:
+        raw = (rdir / "requests" / (entry["id"] + ".json")).read_bytes()
+    except OSError:
+        return None, "MISSING"
+    if not entry.get("sha256") or hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+        return None, "SHA_MISMATCH"
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        payload = None
+    return (payload, None) if isinstance(payload, dict) else (None, "CORRUPT")
+
+
+# ---- probes: every one fails closed (unreadable evidence is never "fine") ----
+
+def run_cmd(argv, env=None, timeout=15.0):
+    """Run a helper from a neutral cwd; return (rc or None, stdout, stderr), never raise."""
+    try:
+        res = subprocess.run(argv, env=env, cwd="/", capture_output=True, text=True, timeout=timeout)
+        return res.returncode, res.stdout or "", res.stderr or ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, "", str(exc)
+
+
+def http_get_json(url, timeout=10.0):
+    try:
+        with _NO_PROXY_OPENER.open(urlrequest.Request(url, method="GET"), timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(raw) if raw.strip() else {}
+    except urlerror.HTTPError as exc:
+        return exc.code, None
+    except (OSError, ValueError, urlerror.URLError):
+        return None, None
+
+
+def read_pid_file(pid_file):
+    try:
+        lines = [ln.strip() for ln in Path(pid_file).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        pid, port = int(lines[0]), int(lines[1])
+        return (pid, port) if pid > 1 and 1 <= port <= 65535 else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def port_listeners(port, lsof_bin):
+    """Set of pids listening on the port, or None when lsof cannot tell."""
+    rc, out, err = run_cmd([lsof_bin, "-nP", "-tiTCP:%d" % port, "-sTCP:LISTEN"], timeout=10.0)
+    if rc == 0:
+        return set(int(tok) for tok in out.split() if tok.isdigit())
+    return set() if (rc == 1 and not out.strip() and not err.strip()) else None
+
+
+def proc_identity(pid, ps_bin):
+    """(True, start time) for a live pid, (True, None) for a provably dead one, (False, None) when unknown."""
+    if not isinstance(pid, int) or pid <= 1:
+        return False, None
+    rc, out, err = run_cmd([ps_bin, "-o", "state=,lstart=", "-p", str(pid)], timeout=10.0)
+    if rc == 0:
+        parts = out.strip().split(None, 1)
+        if len(parts) != 2:
+            return False, None
+        return (True, None) if parts[0].startswith("Z") else (True, parts[1].strip() or None)
+    if rc == 1 and not out.strip() and not err.strip():
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True, None
+        except OSError:
+            pass
+    return False, None
+
+
+class Target:
+    """The one launchd job, pid file and port this tick may act on, plus the helper binaries."""
+
+    def __init__(self, cfg, sroot):
+        self.cfg, self.error = cfg, None
+        self.launchd, self.pid_file, self.port = None, None, None
+        raw = cfg.get("label")
+        label = raw.strip() if isinstance(raw, str) else ""
+        if label.startswith("gui/%d/" % os.getuid()):
+            label = label.split("/", 2)[2]
+        scratch = bool(os.environ.get("SWARM_SHARED_ROOT")) and not _is_under(sroot, Path.home() / "agent-skills")
+        pid_file, port = cfg.get("pid_file"), cfg.get("port")
+        if os.environ.get("SWARM_SCRATCH") == "1" and not scratch:
+            self.error = "SWARM_SCRATCH without scratch root"
+        elif label not in (SCRATCH_LABELS if scratch else (LIVE_LABEL,)):
+            self.error = "disallowed config label: %s" % raw
+        elif not isinstance(pid_file, str) or not os.path.isabs(pid_file) or (scratch and _is_under(pid_file, Path.home() / ".omnigent")):
+            self.error = "invalid pid_file"
+        elif type(port) is not int or not (1 <= port <= 65535) or (scratch and port == LIVE_PORT):
+            self.error = "invalid port"
+        else:
+            self.launchd, self.pid_file, self.port = self.job(label), Path(pid_file), port
+
+    def bin(self, key, default):
+        val = self.cfg.get(key)
+        return val if isinstance(val, str) and val.strip() else default
+
+    @staticmethod
+    def job(label):
+        return "gui/%d/%s" % (os.getuid(), label)
+
+    def launchctl(self, *args):
+        return run_cmd([self.bin("launchctl_bin", "/bin/launchctl")] + list(args), timeout=30.0)
+
+    def jobs_loaded(self):
+        return all(self.launchctl("print", self.job(self.cfg.get(key, default)))[0] == 0
+                   for key, default in (("wake_label", "com.swarm.wake"), ("desk_label", "com.swarm.desk")))
+
+    def listeners(self):
+        return port_listeners(self.port, self.bin("lsof_bin", "/usr/sbin/lsof"))
+
+    def identity(self, pid):
+        return proc_identity(pid, self.bin("ps_bin", "/bin/ps"))
+
+    def server_pid(self, not_pid=None):
+        """Pid of the server proven to hold the port: named by the pid file with our port, and the only listener."""
+        pf = read_pid_file(self.pid_file)
+        if pf is None or pf[1] != self.port or pf[0] == not_pid:
+            return None, "pid_file_not_ready"
+        if self.listeners() != {pf[0]}:
+            return None, "listener_not_ready"
+        return pf[0], None
+
+    def port_state(self, req):
+        """Who holds the port, judged against the logged old server: old | free | new | unknown:<why>."""
+        old_pid, old_lstart = req.get("old_pid"), req.get("old_lstart")
+        if not isinstance(old_pid, int) or not isinstance(old_lstart, str) or not old_lstart:
+            return "unknown:missing_old_identity"
+        known, lstart = self.identity(old_pid)
+        if not known:
+            return "unknown:ps_unreadable"
+        if lstart == old_lstart:
+            return "old"
+        listeners = self.listeners()
+        if listeners is None:
+            return "unknown:lsof_error"
+        if not listeners:
+            return "free"
+        return "new" if self.server_pid(not_pid=old_pid)[0] else "unknown:port_busy"
+
+    def stop_old_server(self, req):
+        """SIGTERM then SIGKILL, each sent only while the pid still has the logged start time."""
+        for sig, wait_s in ((signal.SIGTERM, SIGTERM_WAIT_S), (signal.SIGKILL, SIGKILL_WAIT_S)):
+            if self.identity(req["old_pid"]) != (True, req["old_lstart"]):
+                return
+            try:
+                os.kill(req["old_pid"], sig)
+            except OSError:
+                return
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline and self.identity(req["old_pid"]) == (True, req["old_lstart"]):
+                time.sleep(0.1)
+
+    def kickstart(self):
+        """Always kickstart -k: right for a running, hung or stopped host."""
+        rc, out, err = self.launchctl("kickstart", "-k", self.launchd)
+        return {"kickstart_ok": rc == 0, "kickstart_rc": rc, "kickstart_out": out[:300], "kickstart_err": err[:300]}
+
+
+def check_sessions_quiet(base_url):
+    after, seen = None, set()
+    for _ in range(MAX_SESSION_PAGES):
+        params = {"kind": "any", "limit": "1000"}
+        if after is not None:
+            params["after"] = after
+        st, body = http_get_json("%s/v1/sessions?%s" % (base_url, urlparse.urlencode(params)))
+        if st != 200 or not isinstance(body, dict) or not isinstance(body.get("data"), list):
+            return False, "sessions_unreadable"
+        for row in body["data"]:
+            if not isinstance(row, dict):
+                return False, "sessions_malformed"
+            if row.get("status") in BUSY_STATUSES:
+                return False, "session_busy:%s" % row.get("status")
+        if not body.get("has_more"):
+            return True, None
+        after = body.get("last_id") or (body["data"][-1].get("id") if body["data"] else None)
+        if not isinstance(after, str) or not after or after in seen:
+            return False, "sessions_stuck_cursor"
+        seen.add(after)
+    return False, "sessions_page_limit"
+
+
+def check_ledger_quiet(sroot, now_dt):
+    """No attempt opened in the last OPEN_ATTEMPT_HOURS is still open (this month's + last month's file)."""
+    outcomes = sroot / "outcomes"
+    starts, closed = {}, set()
+    try:
+        os.listdir(str(outcomes))
+        for ym in ((now_dt.replace(day=1) - timedelta(days=1)).strftime("%Y-%m"), now_dt.strftime("%Y-%m")):
+            path = outcomes / ("attempts-%s.jsonl" % ym)
+            if not path.exists():
+                continue
+            for raw in path.read_text(encoding="utf-8").splitlines():
+                if not raw.strip():
+                    continue
+                row = json.loads(raw)
+                ev, aid = row.get("event"), row.get("attempt_id")
+                if ev == "start" and isinstance(aid, str) and aid:
+                    starts[aid] = datetime.strptime(row.get("ts"), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                elif ev == "close":
+                    closed.add(aid)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False, "ledger_unreadable"
+    for aid, dt in starts.items():
+        if aid not in closed and (now_dt - dt).total_seconds() <= OPEN_ATTEMPT_HOURS * 3600.0:
+            return False, "attempt_open:%s" % aid
+    return True, None
+
+
+def check_sound_quiet(tgt):
+    """What would go live is sound: committed bundle, and the installed runtime imports."""
+    bundle_dir = tgt.cfg.get("bundle_dir")
+    if not isinstance(bundle_dir, str) or not Path(bundle_dir).is_dir():
+        return False, "bundle_missing"
+    rc, out, _ = run_cmd([tgt.bin("git_bin", "/usr/bin/git"), "-C", bundle_dir, "status", "--porcelain"],
+                         env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+    if rc != 0:
+        return False, "git_error"
+    if out.strip():
+        return False, "bundle_dirty"
+    py = tgt.cfg.get("omnigent_python")
+    if not isinstance(py, str) or not os.path.isfile(py):
+        return False, "omnigent_python_missing"
+    # -I and run_cmd's neutral cwd: a checkout in the caller's cwd or PYTHONPATH must not shadow the install
+    rc, _, _ = run_cmd([py, "-I", "-c", IMPORT_CHECK], timeout=30.0)
+    return (True, None) if rc == 0 else (False, "import_check_failed")
+
+
+def check_resume_quiet(tgt, sroot, manager_run, now_dt):
+    """The path that wakes the manager afterwards exists."""
+    for key, default, err in (("wake_label", "com.swarm.wake", "wake_job_unloaded"),
+                              ("desk_label", "com.swarm.desk", "desk_job_unloaded")):
+        if tgt.launchctl("print", tgt.job(tgt.cfg.get(key, default)))[0] != 0:
+            return False, err
+    try:
+        source = json.loads((manager_run / "wake" / "sources" / "restart.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        source = None
+    if not isinstance(source, dict):
+        return False, "restart_source_missing"
+    hb_path = sroot / "wake" / "heartbeat.json"
+    if not hb_path.exists():
+        hb_path = manager_run / "wake" / "dispatch.json"
+    try:
+        last_pass = parse_utc(json.loads(hb_path.read_text(encoding="utf-8")).get("last_pass"))
+    except (OSError, ValueError, AttributeError):
+        last_pass = None
+    if last_pass is None or (now_dt - last_pass).total_seconds() > WAKE_STALE_S:
+        return False, "wake_heartbeat_stale"
+    return True, None
+
+
+def verify_recovery(tgt, base_url, req):
+    """(new server pid, host id, None) once server, host and jobs are all back, else (None, None, failed check)."""
+    new_pid, why = tgt.server_pid(not_pid=req.get("old_pid"))
+    if new_pid is None:
+        return None, None, why
+    if http_get_json(base_url + "/health", timeout=5.0)[0] != 200:
+        return None, None, "health_not_200"
+    st, body = http_get_json("%s/v1/sessions/%s?include_items=false" % (base_url, norm_session(req.get("session"))), timeout=5.0)
+    host_id = body.get("host_id") if st == 200 and isinstance(body, dict) else None
+    if not isinstance(host_id, str) or not host_id.strip():
+        return None, None, "manager_host_id_missing"
+    st, body = http_get_json(base_url + "/v1/hosts", timeout=5.0)
+    hosts = body.get("hosts") if st == 200 and isinstance(body, dict) else None
+    if not isinstance(hosts, list) or not any(
+            isinstance(h, dict) and (h.get("host_id") or h.get("id")) == host_id and h.get("status") == "online" for h in hosts):
+        return None, None, "host_offline"
+    if not tgt.jobs_loaded():
+        return None, None, "jobs_unloaded"
+    return new_pid, host_id, None
+
+
+# ---- the tick: one rule per state, every transition one log row ----
+
+class Tick:
+    def __init__(self, rdir, sroot, cfg, manager_run, base_url, now_dt):
+        self.rdir, self.sroot, self.cfg, self.manager_run = rdir, sroot, cfg, manager_run
+        self.base_url, self.now = base_url, now_dt
+        self.tgt = Target(cfg, sroot)
+
+    def log(self, event, req, **fields):
+        return log_event(self.rdir, event, req["id"], **fields)
+
+    def alert_once(self, req, kind, line, **fields):
+        if kind in req["alerts"]:
+            return
+        self.log("alert", req, kind=kind, **fields)
+        req["alerts"].add(kind)
+        print(line)
+
+    def logs_hint(self):
+        return "Logs: %s, %s." % (self.tgt.pid_file.parent / "logs" / "host" / "service.log", self.rdir / "log.jsonl")
+
+    def wake_recorded(self, req_id):
+        wake = self.manager_run / "wake"
+        return any((wake / kind / "restart" / (req_id + ".json")).exists() for kind in ("events", "acks"))
+
+    def emit_wake(self, req, outcome, **data):
+        """One metadata-only wake event per request; idempotent, retried by reconcile on later ticks."""
+        if self.wake_recorded(req["id"]):
+            return
+        payload = dict({"old_pid": None, "new_pid": None, "restarted_at": None, "checks": {}}, id=req["id"], outcome=outcome, **data)
+        raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+        if len(raw) >= MAX_WAKE_DATA_BYTES:
+            raw = json.dumps(dict(payload, checks={"truncated": True}), sort_keys=True).encode("utf-8")
+        sw = find_swarmctl(self.sroot)
+        if sw is None:
+            self.log("wake_emit_failed", req, reason="no_swarmctl")
+            return
+        fd, tmp_path = tempfile.mkstemp(prefix=".wake-", suffix=".json", dir=str(self.rdir))
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(raw)
+            rc, out, err = run_cmd([sys.executable, "-I", str(sw), "wake", "emit", "--run", str(self.manager_run),
+                                    "--source", "restart", "--key", req["id"], "--data", tmp_path])
+        finally:
+            os.unlink(tmp_path)
+        if rc != 0:
+            self.log("wake_emit_failed", req, rc=rc, out=out[:200], err=err[:200])
+
+    def reconcile_wakes(self, requests):
+        for e in requests.values():
+            if e["state"] == "up":
+                self.emit_wake(e, "up", old_pid=e.get("old_pid"), new_pid=e.get("new_pid"),
+                               restarted_at=e.get("up_ts"), checks=e.get("checks") or {})
+            elif e["state"] in CLOSABLE_STATES:
+                self.emit_wake(e, e["state"], checks={"reason": e.get("reason") or e["state"]})
+
+    def end(self, req, outcome, reason):
+        self.log(outcome, req, reason=reason)
+        self.emit_wake(req, outcome, checks={"reason": reason})
+
+    def refusal(self, req, meta):
+        """(outcome, reason) when the request must end without a restart, else None."""
+        if seconds_since(self.now, req.get("expires")) >= 0 and parse_utc(req.get("expires")):
+            return "expired", "request_expired"
+        payload, problem = read_request_file(self.rdir, req)
+        if problem:
+            return "refused", {"SHA_MISMATCH": "request_sha_mismatch"}.get(problem, "request_file_unreadable")
+        bound = bound_session(self.manager_run)
+        if not bound or bound != norm_session(req.get("session")) or bound != norm_session(payload.get("session")):
+            return "refused", "session_mismatch"
+        if self.tgt.error:
+            return "refused", self.tgt.error
+        try:
+            permitted = bool((self.rdir / "permission.txt").read_text(encoding="utf-8").strip())
+        except OSError:
+            permitted = False
+        if not permitted:
+            return "refused", "missing_permission"
+        try:
+            min_gap_s = max(0.0, float(self.cfg.get("min_gap_hours", DEFAULT_MIN_GAP_HOURS))) * 3600.0
+        except (TypeError, ValueError):
+            min_gap_s = DEFAULT_MIN_GAP_HOURS * 3600.0
+        for other_id, ts in meta["restart_ts"].items():
+            if other_id != req["id"] and parse_utc(ts) and seconds_since(self.now, ts) < min_gap_s:
+                return "refused", "cooldown_active"
+        return None
+
+    def waiting(self, req, meta):
+        refusal = self.refusal(req, meta)
+        if refusal:
+            return self.end(req, *refusal)
+        tgt = self.tgt
+        for check in (lambda: check_sessions_quiet(self.base_url), lambda: check_ledger_quiet(self.sroot, self.now),
+                      lambda: check_sound_quiet(tgt), lambda: check_resume_quiet(tgt, self.sroot, self.manager_run, self.now)):
+            quiet, reason = check()
+            if not quiet:
+                return self.log("tick", req, state="waiting", quiet=False, quiet_count=0, blocked_by=reason)
+        if req["quiet_count"] < 1:
+            return self.log("tick", req, state="waiting", quiet=True, quiet_count=1)
+        # Quiet twice: pin the server's identity in the log before anything is touched.
+        pf = read_pid_file(tgt.pid_file)
+        if pf is None or pf[1] != tgt.port:
+            return self.end(req, "refused", "pid_file_port_mismatch")
+        if tgt.server_pid()[0] is None:
+            return self.end(req, "refused", "pid_not_listener")
+        known, lstart = tgt.identity(pf[0])
+        if not known or not lstart:
+            return self.end(req, "refused", "pid_lstart_unreadable")
+        rc, out, _ = tgt.launchctl("print", tgt.launchd)
+        host_pid = re.search(r"^\s*pid\s*=\s*(\d+)\s*$", out, re.MULTILINE) if rc == 0 else None
+        req.update(old_pid=pf[0], old_lstart=lstart)
+        self.log("stopping", req, old_pid=pf[0], old_lstart=lstart, old_host_pid=int(host_pid.group(1)) if host_pid else None)
+        self.stopping(req)
+
+    def stopping(self, req):
+        tgt = self.tgt
+        state = tgt.port_state(req)
+        if state == "old" and req["stop_tries"] < MAX_STOP_TRIES:
+            tgt.stop_old_server(req)
+            state = tgt.port_state(req)
+        if state == "free":
+            # Old server gone and nothing in its place: start a fresh host (and with it a fresh server).
+            self.log("starting", req, kickstart_no=1, **tgt.kickstart())
+        elif state == "new":
+            # A verified new server already holds the port (an earlier tick died right after its kickstart).
+            self.log("starting", req, kickstart_no=1, adopted=True)
+        elif req["stop_tries"] >= MAX_STOP_TRIES:
+            return self.log("tick", req, state="stopping", note="stop_tries_exhausted", port_state=state)
+        else:
+            self.log("stop_failed", req, reason="server_alive" if state == "old" else state.split(":")[-1], **{"try": req["stop_tries"] + 1})
+            return self.alert_once(req, "stop_failed", "Omnigent old server did not stop for restart %s at %s. %s"
+                                   % (req["id"], fmt_pst(self.now), self.logs_hint()))
+        req["kickstart_count"] += 1
+        self.starting(req, wait_s=POST_KICKSTART_WAIT_S)
+
+    def starting(self, req, wait_s=0.0):
+        tgt = self.tgt
+        deadline = time.monotonic() + wait_s
+        while True:
+            new_pid, host_id, failed_check = verify_recovery(tgt, self.base_url, req)
+            if new_pid or time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+        if new_pid:
+            checks = {"pid_file": True, "health": True, "host_online": True, "jobs_loaded": True}
+            up_ts = self.log("up", req, old_pid=req.get("old_pid"), new_pid=new_pid, host_id=host_id, checks=checks)
+            self.emit_wake(req, "up", old_pid=req.get("old_pid"), new_pid=new_pid, restarted_at=up_ts, checks=checks)
+            if "start_timeout" in req["alerts"] and "recovered" not in req["notices"]:
+                self.log("notice", req, kind="recovered")
+                print("Omnigent recovered for restart %s at %s (new pid %d)." % (req["id"], fmt_pst(utc_now()), new_pid))
+            return
+        if wait_s:
+            return
+        elapsed = seconds_since(self.now, req.get("first_kickstart_ts"))
+        row = {"state": "starting", "failed_check": failed_check}
+        if elapsed >= RETRY_KICKSTART_S and req["kickstart_count"] < MAX_KICKSTARTS:
+            # Second kickstart only once the old server is proven dead and the port is free or held by a verified new server.
+            state = tgt.port_state(req)
+            if state in ("free", "new"):
+                return self.log("kickstart", req, kickstart_no=req["kickstart_count"] + 1, port_state=state, **tgt.kickstart())
+            row["retry_blocked"] = state.split(":")[-1]
+        if elapsed >= START_ALERT_S and "start_timeout" not in req["alerts"]:
+            return self.alert_once(req, "start_timeout", "Omnigent did not come back after restart %s at %s. %s"
+                                   % (req["id"], fmt_pst(self.now), self.logs_hint()), failed_check=failed_check)
+        self.log("tick", req, **row)
+
+    def up(self, req):
+        if seconds_since(self.now, req.get("up_ts")) >= RESUME_ALERT_S:
+            self.alert_once(req, "resume_timeout", "Omnigent is back but the manager has not resumed; open its chat and write: resume.")
+
+
+def _tick_locked(args, rdir, sroot):
+    requests, _, meta = load_log(rdir)
+    if not meta["installed"]:
+        log_event(rdir, "installed")
+        print("restart tick installed")
+    for e in requests.values():
+        if e["state"] == "done" and "done_notice" not in e["notices"]:
+            log_event(rdir, "notice", e["id"], kind="done_notice")
+            print("Omnigent restarted %s for the swarm manager, %s; manager resumed %s"
+                  % (fmt_pst(parse_utc(e.get("up_ts")) or utc_now()), e["id"], fmt_pst(parse_utc(e.get("done_ts")) or utc_now())))
+    active = open_requests(requests)
+    if not active and not any(e["state"] in CLOSABLE_STATES for e in requests.values()):
+        return
+    cfg, manager_run = load_config(rdir)
+    base_url = getattr(args, "base", None) or cfg.get("base_url")
+    tick = Tick(rdir, sroot, cfg, manager_run, base_url.rstrip("/") if isinstance(base_url, str) else "", utc_now())
+    tick.reconcile_wakes(requests)
+    if not active:
+        return
+    if not tick.base_url:
+        die("missing base_url")
+    req = active[-1]
+    if req["state"] == "waiting":
+        tick.waiting(req, meta)
+    elif tick.tgt.error:
+        tick.log("tick", req, state=req["state"], blocked_by=tick.tgt.error)
+    else:
+        getattr(tick, req["state"])(req)
+
+
+def in_error_streak(rdir):
+    """True when the newest tick outcome in the log is an error (rows a failing tick wrote before it are skipped)."""
+    try:
+        lines = (rdir / "log.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    for raw in reversed(lines):
+        try:
+            event = json.loads(raw).get("event")
+        except (ValueError, AttributeError):
+            continue
+        if event in ("error", "tick_ok"):
+            return event == "error"
+    return False
+
+
+def cmd_tick(args):
+    """Never raises, never writes stderr, always exits 0: OpenClaw relays all output and disables failing jobs."""
+    rdir = None
+    try:
+        sroot = shared_root()
+        rdir = sroot / "restart"
+        with hold_lock(rdir):
+            _tick_locked(args, rdir, sroot)
+            log_event(rdir, "tick_ok")
+    except Exception as exc:
+        alerted_before = rdir is not None and in_error_streak(rdir)
+        try:
+            log_event(rdir, "error", alerted=not alerted_before, error=type(exc).__name__, detail=str(exc)[:200])
+        except Exception:
+            pass
+        if not alerted_before:
+            print("Omnigent restart tick hit an unexpected error at %s. Log: %s."
+                  % (fmt_pst(utc_now()), (rdir / "log.jsonl") if rdir else "restart/log.jsonl"))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="restartctl", description="Manage Omnigent restart requests.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_req = sub.add_parser("request", help="File a new restart request.")
+    for flag, text in (("--run", "Absolute path to manager run."), ("--why-file", "Why file (<= 400 chars)."),
+                       ("--live-file", "Changes going live."), ("--after-file", "Post-restart checks.")):
+        p_req.add_argument(flag, help=text)
+    sub.add_parser("cancel", help="Cancel a waiting restart request.").add_argument("--id", help="Request id.")
+    sub.add_parser("status", help="Show restart status and last tick age.").add_argument("--id", help="Request id.")
+    sub.add_parser("done", help="Ack wake event and close an up/refused/expired request.").add_argument("--id", help="Request id.")
+    sub.add_parser("tick", help="Advance the restart state machine.").add_argument("--base", help="Override base URL.")
+    args = parser.parse_args(argv)
+    if args.cmd == "tick":
+        return cmd_tick(args)
+    try:
+        rdir = shared_root() / "restart"
+        with hold_lock(rdir):
+            {"request": cmd_request, "cancel": cmd_cancel, "status": cmd_status, "done": cmd_done}[args.cmd](args, rdir)
+    except Fail as exc:
+        print("restartctl: %s" % exc, file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

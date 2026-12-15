@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.swarm.desk</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/python3</string>
+		<string>-I</string>
+		<string>__SWARM_HOME__/_shared/bin/deskctl</string>
+		<string>run</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/usr/bin:/bin</string>
+		<key>SWARM_SHARED_ROOT</key>
+		<string>__SWARM_HOME__/_shared</string>
+	</dict>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>__SWARM_HOME__/_shared/desk/launchd.out</string>
+	<key>StandardErrorPath</key>
+	<string>__SWARM_HOME__/_shared/desk/launchd.err</string>
+	<key>WorkingDirectory</key>
+	<string>__SWARM_HOME__/_shared</string>
+</dict>
+</plist>

@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "note": "Source authority for machinery learnings. Lives in _governance/ (hidden from coordinators). Higher wins a conflict. Operator-owned; add a row whenever the model registry gains a model. Keys are lower-cased model ids. Effort level is ignored.",
+  "user": 100,
+  "default": 0,
+  "models": {
+    "claude-fable-5-2": 60,
+    "gpt-6-astra": 50,
+    "claude-opus-5-5": 50,
+    "gpt-6.1-sol": 30,
+    "claude-sonnet-5-5": 30,
+    "gpt-6.1-terra": 20,
+    "gpt-6-luna": 10,
+    "claude-haiku-5-5": 10
+  }
+}

@@ -1,0 +1,49 @@
+{
+ "schema": 1,
+ "revision": 1,
+ "updated": "2026-11-22",
+ "source": "T040 DESIGN.md amended by BATCH_A_RESULTS.md (M01-M07) and BATCH_B_RESULTS.md (M09-M11); read by `swarmctl panes reap`. Change numbers here, never in prose.",
+ "harnesses": {
+  "claude": {
+   "agent_names": ["claude-native-ui"],
+   "terminal_id": "terminal_claude_main",
+   "close": true,
+   "window_min": 60,
+   "close_after_min": 60,
+   "consider_from_min": 55,
+   "limit": null,
+   "basis": "1 h cache-write tier (Claude Code >= 2.1.318); no miss under 60 min, edge 58-69 min unsampled (M07); omnigent 0.18 relaunch rewrites the transcript so any close costs a re-prefill (M10). consider_from_min: M07 'consider closing at 55' is reported by the dry run only; nothing inside the window is closed."
+  },
+  "codex": {
+   "agent_names": ["codex-native-ui"],
+   "terminal_id": "terminal_codex_main",
+   "close": false,
+   "window_min": null,
+   "limit": null,
+   "basis": "not closed by default: HTTP close route leaves codex app-server behind (039); relaunch cache ~= no relaunch (M04); M13 open"
+  },
+  "agy": {
+   "agent_names": ["antigravity-native-ui"],
+   "terminal_id": "terminal_antigravity_main",
+   "close": false,
+   "window_min": null,
+   "limit": null,
+   "basis": "not closed: pane close leaves a hot reader loop (039 follow-up 1); window ~10 min unverified (M06); M14 open"
+  }
+ },
+ "pane_cap": null,
+ "pane_cap_basis": "no generic cap: latency did not track Claude/codex pane count (M05). Per-harness `limit` is off (null); when set it only warns.",
+ "close_now": {
+  "settle_min": 2,
+  "title_regex": "(?i)(^|[^a-z])scratch([^a-z]|$)",
+  "retried": true,
+  "scratch_runs": true,
+  "basis": "class C (DESIGN section 3): retried attempts, scratch runs (`swarmctl run scratch`), scratch-titled sessions and `panes mark-close` sessions close once idle for settle_min, not the harness window"
+ },
+ "busy": {
+  "mcp_child_regex": "(?i)mcp",
+  "shell_regex": "^(/\\S*/)?(ba|z|da|k|c|tc|fi)?sh( |$)",
+  "basis": "M11: a pane close kills Claude background tasks; background_task_count goes stale after close, so it and the process tree are read right before closing. A shell child is never treated as MCP."
+ },
+ "keep_warm_ping": {"built": false, "basis": "M12 pending; keep marks only hold the pane open"}
+}

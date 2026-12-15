@@ -1,0 +1,502 @@
+{
+  "schema_version": 1,
+  "revision": 3,
+  "published_at": "2026-11-12",
+  "review_due_at": null,
+  "owner": "Operator-owned. Coordinators propose registry changes through swarmctl kb propose --kind registry; never edit mid-run.",
+  "how_to_use": "Read README once at seed; resolve aliases and role defaults into todo.md Routing. At dispatch use item worker override or role Routing; attempt start checks latch and records choice. User rules edit todo immediately. Never null model.",
+  "stale_policy": "If review_due_at is set and past, use saved routing and mention the stale registry in the summary; the operator refreshes it.",
+  "basis_legend": {
+    "user-policy": "operator policy (provenance in 'basis_ref')",
+    "vendor-description": "provider's own model-list description (codex models_cache.json)",
+    "curated": "reviewer judgment; no measured quality",
+    "measured": "observed data; see field notes for what was measured"
+  },
+  "quality_note": "No role default here is an empirically measured quality winner. Defaults are operator policy, vendor description and cost tier. Replace them with what your own runs show.",
+  "cost_note": "relative_cost_tier is ordinal (1 cheapest .. 5 most expensive). observed_median_session_usd is a descriptive median of logged per-worker session cost across mixed workloads, left null in this template; it is not a price, not per-task, and not comparable across roles. published_price is null until verified from an official source.",
+  "harnesses": {
+    "codex-native-ui": {
+      "family": "openai",
+      "model_ids": "bare (e.g. gpt-6-luna)",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "note": "Per-session CODEX_HOME copies ~/.codex/config.toml and pins the launch model only if one is passed; a null model silently inherits the host default. Always pass model."
+    },
+    "claude-native-ui": {
+      "family": "anthropic",
+      "model_ids": "full (e.g. claude-opus-5-5)",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    "antigravity-native-ui": {
+      "family": "google",
+      "model_ids": "agy ids from `agy models` (e.g. gemini-4-hydrogen-high), never the picker display names",
+      "note": "pass the agy id as model; a display name is rejected with a 400. No role default; list ids with `agy models`."
+    },
+    "claude-sdk": {
+      "family": "anthropic",
+      "note": "NOT a worker harness: file/shell tools disabled. Coordinator brain only."
+    }
+  },
+  "role_defaults": {
+    "info-gathering": {
+      "primary": "gpt-6-luna",
+      "alternates": [
+        "claude-haiku-5-5"
+      ],
+      "basis": "user-policy",
+      "basis_ref": "operator policy"
+    },
+    "mechanical": {
+      "primary": "gpt-6-luna",
+      "alternates": [
+        "claude-haiku-5-5"
+      ],
+      "basis": "curated",
+      "basis_ref": "curated: cheapest current tier"
+    },
+    "implementation": {
+      "primary": "gpt-6.1-sol",
+      "alternates": [
+        "claude-sonnet-5-5"
+      ],
+      "basis": "vendor-description",
+      "basis_ref": "vendor model-list description: latest workhorse model for coding and everyday work"
+    },
+    "analysis": {
+      "primary": "gpt-6.1-sol",
+      "alternates": [
+        "claude-sonnet-5-5"
+      ],
+      "basis": "user-policy",
+      "basis_ref": "operator policy"
+    },
+    "planning": {
+      "primary": "gpt-6-astra",
+      "alternates": [
+        "claude-opus-5-5"
+      ],
+      "basis": "user-policy",
+      "basis_ref": "operator policy"
+    },
+    "review": {
+      "primary": "claude-sonnet-5-5",
+      "alternates": [
+        "claude-opus-5-5",
+        "gpt-6.1-sol"
+      ],
+      "basis": "user-policy",
+      "basis_ref": "operator policy; cross-family rule: the verifier family must differ from the producer's family"
+    },
+    "final-review": {
+      "primary": "claude-opus-5-5",
+      "alternates": [
+        "gpt-6-astra"
+      ],
+      "basis": "user-policy",
+      "basis_ref": "operator policy"
+    }
+  },
+  "equivalence": {
+    "rule": "FALLBACK ONLY. Use a tier partner only when the provider of the chosen model is out of credit (usage/quota limit or exhausted credit reported by the launch or session, or the user says so). Never for any other failure (model refused, harness crash, bad output), never to save cost, never as a routing default. A model the user named (todo worker: line with a user quote, or --choice-basis user) is NEVER swapped: pause that item and ask the user, or wait for the reset. Order: same-tier partner on the other non-Google provider first; the Gemini member only if that is also out of credit and its confidence is not UNCLEAR (UNCLEAR members need the user's OK). Never pick a latched model; tiers list current ids only. Keep the effort level. Keep the cross-family verifier rule: if the fallback makes producer and reviewer the same family, move the reviewer to another family.",
+    "record": "Edit the affected Routing/worker: lines in the same turn with a trailing comment '# fallback: <original> out of credit <date>'; dispatch with attempt start --choice-basis registry --requested '<original> (out of credit; tier <tier>)'. Restore the original when its credit resets. Tell the user in the next summary.",
+    "basis": "user-policy",
+    "basis_ref": "operator policy, 2026-11-21: models of the same tier on different providers (opus and sol, fable and astra, sonnet and terra, haiku and luna) stand in for each other only when one provider is out of credit; Gemini models are paired by benchmark results",
+    "evidence": "Gemini placement and benchmark caveats: the operator's report (web, checked 2026-11-21; mostly Artificial Analysis Intelligence Index v5 via AA pages and secondary aggregators; numbers differ by source and index version). Re-check `agy models` and current benchmarks on your host.",
+    "checked_at": "2026-11-21",
+    "review_due_at": "2026-12-21",
+    "tiers": [
+      {
+        "tier": "frontier",
+        "anthropic": "claude-fable-5-2",
+        "openai": "gpt-6-astra",
+        "google": {
+          "id": "gemini-4-neon-xhigh",
+          "confidence": "medium",
+          "why": "AA Intelligence Index v5: Neon xhigh 61, Fable 5.2 ~65, gpt-6-astra 57 (a newer Astra scores 62 but is not in this host's codex model list). Neon xhigh sits between them."
+        },
+        "benchmark_note": "Pair is user policy; on AA v5 Fable leads gpt-6-astra by ~7-8 points, so this tier is not parity."
+      },
+      {
+        "tier": "strong",
+        "anthropic": "claude-opus-5-5",
+        "openai": "gpt-6.1-sol",
+        "google": {
+          "id": "gemini-4-neon-high",
+          "confidence": "medium",
+          "why": "AA v5: Opus 5.5 58-59, Neon high ~60 at under half Carbon's cost per task; Sol 51.8-55. Neon high matches Opus; gemini-4-hydrogen-xhigh (54) is the closer match to Sol."
+        },
+        "benchmark_note": "CHALLENGE: gpt-6.1-sol scores below Opus 5.5 (AA 51.8-55 vs 58-59; Terminal-Bench 4.0 Opus 66.4) and nearer Sonnet 5.5. Kept as the user's pairing (cost-tier/role match); expect lower quality on hard items when falling back Opus -> Sol."
+      },
+      {
+        "tier": "balanced",
+        "anthropic": "claude-sonnet-5-5",
+        "openai": "gpt-6.1-terra",
+        "google": {
+          "id": "gemini-4-hydrogen-high",
+          "confidence": "low",
+          "alternates": [
+            "gemini-4-argon-medium"
+          ],
+          "why": "AA v5: Sonnet 5.5 ~54-56, Terra ~51, Hydrogen high 51, Argon 50-52.6. Hydrogen beats Argon on the index at a lower list price ($1.50/$7.50 vs $4/$20 per 1M); Argon is stronger on coding benchmarks (Terminal-Bench 4.0 57.6 vs 54) and least hallucination-prone."
+        },
+        "benchmark_note": "Reasonable parity on AA (within ~5 points). Codex now describes gpt-6.1-terra as excelling at visual understanding and computer use."
+      },
+      {
+        "tier": "fast",
+        "anthropic": "claude-haiku-5-5",
+        "openai": "gpt-6-luna",
+        "google": {
+          "id": "gemini-3.8-flash-medium",
+          "confidence": "UNCLEAR",
+          "why": "Haiku 5.5 vs Flash only on mismatched index versions (v4.3.2: Haiku max 43.4, Flash high 40.9; AA's own Flash page shows a different scale). Flash list price $0.75/$3.75 per 1M is ~7x Haiku/Luna ($0.10/$0.50). Hydrogen is NOT this tier: AA 51-54 and ~15x the price."
+        },
+        "benchmark_note": "CHALLENGE (mild): gpt-6-luna trails Haiku 5.5 (AA 28-38 vs 36-43, sources disagree). Same list price; fine for info-gathering/mechanical items."
+      }
+    ],
+    "not_paired": {
+      "gemini-4-carbon": "Not on this host (`agy models` 2026-11-21 lists no Carbon; AA: limited rollout to selected users). Benchmarks would place it in frontier/strong (AA v5 59-60, top CursorBench). Add it only after it appears in `agy models`.",
+      "gemini-pro-orchestrator-neon": "agy orchestrator alias, not a worker model; not paired.",
+      "gemini-pro-orchestrator-g1-pro": "agy orchestrator alias (Argon), not a worker model; not paired."
+    }
+  },
+  "models": [
+    {
+      "id": "gpt-6-luna",
+      "harness": "codex-native-ui",
+      "status": "current",
+      "relative_cost_tier": 1,
+      "observed_median_session_usd": null,
+      "observed_n": null,
+      "published_price": null,
+      "when_to_use": "information gathering, inventories, reading/collecting, mechanical edits, doc sweeps, simple validation runs",
+      "avoid_for": "ambiguous design, cross-cutting refactors, final judgment",
+      "availability": {
+        "source": "codex model list (models_cache.json)",
+        "checked_at": null
+      },
+      "supersedes": [
+        "gpt-5.6-luna"
+      ]
+    },
+    {
+      "id": "gpt-6.1-sol",
+      "harness": "codex-native-ui",
+      "status": "current",
+      "relative_cost_tier": 3,
+      "observed_median_session_usd": null,
+      "observed_n": null,
+      "published_price": null,
+      "when_to_use": "implementation, analysis execution, most coding items",
+      "avoid_for": "pure collection (use luna)",
+      "availability": {
+        "source": "codex model list (models_cache.json)",
+        "checked_at": null
+      },
+      "supersedes": [
+        "gpt-6-sol",
+        "gpt-5.6-sol"
+      ]
+    },
+    {
+      "id": "gpt-6-astra",
+      "harness": "codex-native-ui",
+      "status": "current",
+      "relative_cost_tier": 5,
+      "observed_median_session_usd": null,
+      "observed_n": null,
+      "published_price": null,
+      "when_to_use": "planning, hard design/analysis plans, the most demanding reasoning items",
+      "avoid_for": "routine implementation, collection",
+      "availability": {
+        "source": "codex model list (models_cache.json)",
+        "checked_at": null
+      },
+      "supersedes": []
+    },
+    {
+      "id": "gpt-6.1-terra",
+      "harness": "codex-native-ui",
+      "status": "current",
+      "relative_cost_tier": 2,
+      "observed_median_session_usd": null,
+      "observed_n": null,
+      "published_price": null,
+      "when_to_use": "no role default (too little evidence); use only when named",
+      "availability": {
+        "source": "codex model list (models_cache.json)",
+        "checked_at": null
+      },
+      "supersedes": [
+        "gpt-5.6-terra"
+      ]
+    },
+    {
+      "id": "claude-opus-5-5",
+      "harness": "claude-native-ui",
+      "status": "current",
+      "relative_cost_tier": 5,
+      "observed_median_session_usd": null,
+      "observed_n": null,
+      "published_price": null,
+      "when_to_use": "probe+plan stages, final review/apply, cross-cutting or ambiguous root causes, coordinator context/drift analysis",
+      "avoid_for": "collection and mechanical items",
+      "availability": {
+        "source": "claude-native sessions accept --model claude-opus-5-5",
+        "checked_at": null
+      },
+      "supersedes": [
+        "claude-opus-5",
+        "claude-opus-4-8"
+      ]
+    },
+    {
+      "id": "claude-sonnet-5-5",
+      "harness": "claude-native-ui",
+      "status": "current",
+      "relative_cost_tier": 3,
+      "observed_median_session_usd": null,
+      "observed_n": null,
+      "published_price": null,
+      "when_to_use": "review/judge of GPT-family work, implementation alternate",
+      "availability": {
+        "source": "claude model list; re-probe before relying on it",
+        "checked_at": null
+      },
+      "supersedes": [
+        "claude-sonnet-5"
+      ]
+    },
+    {
+      "id": "claude-haiku-5-5",
+      "harness": "claude-native-ui",
+      "status": "current",
+      "relative_cost_tier": 1,
+      "observed_median_session_usd": null,
+      "observed_n": null,
+      "published_price": null,
+      "when_to_use": "cheap Claude-family alternate for collection or cross-family checks of trivial work",
+      "availability": {
+        "source": "claude model list; re-probe before relying on it",
+        "checked_at": null
+      },
+      "supersedes": [
+        "claude-haiku-4-5"
+      ]
+    },
+    {
+      "id": "claude-fable-5-2",
+      "harness": "claude-native-ui",
+      "status": "current",
+      "relative_cost_tier": null,
+      "observed_median_session_usd": null,
+      "observed_n": null,
+      "published_price": null,
+      "when_to_use": "no role default; use only when named",
+      "availability": {
+        "source": "listed as a current Claude family member; no role default",
+        "checked_at": null
+      },
+      "supersedes": [
+        "claude-fable-5"
+      ]
+    },
+    {
+      "id": "gpt-5.6-luna",
+      "harness": "codex-native-ui",
+      "status": "latched",
+      "superseded_by": "gpt-6-luna",
+      "relative_cost_tier": 1,
+      "observed_median_session_usd": null,
+      "observed_n": null,
+      "published_price": null,
+      "when_to_use": "Refused by the latch; use superseded_by successor after explaining the latch.",
+      "availability": {
+        "source": "codex model list (models_cache.json)",
+        "checked_at": null
+      }
+    },
+    {
+      "id": "gpt-6-sol",
+      "harness": "codex-native-ui",
+      "status": "latched",
+      "superseded_by": "gpt-6.1-sol",
+      "when_to_use": "Refused by the latch; use superseded_by successor after explaining the latch."
+    },
+    {
+      "id": "gpt-5.6-sol",
+      "harness": "codex-native-ui",
+      "status": "latched",
+      "superseded_by": "gpt-6.1-sol",
+      "observed_median_session_usd": null,
+      "observed_n": null,
+      "when_to_use": "Refused by the latch; use superseded_by successor after explaining the latch."
+    },
+    {
+      "id": "gpt-5.6-terra",
+      "harness": "codex-native-ui",
+      "status": "latched",
+      "superseded_by": "gpt-6.1-terra",
+      "when_to_use": "Refused by the latch; use superseded_by successor after explaining the latch."
+    },
+    {
+      "id": "claude-opus-5",
+      "harness": "claude-native-ui",
+      "status": "latched",
+      "superseded_by": "claude-opus-5-5",
+      "when_to_use": "Refused by the latch; use superseded_by successor after explaining the latch."
+    },
+    {
+      "id": "claude-sonnet-5",
+      "harness": "claude-native-ui",
+      "status": "latched",
+      "superseded_by": "claude-sonnet-5-5",
+      "when_to_use": "Refused by the latch; use superseded_by successor after explaining the latch."
+    },
+    {
+      "id": "deepseek/deepseek-v4.1-flash",
+      "harness": "pi worker coordinator/workers/deepseek-flash",
+      "status": "optional",
+      "when_to_use": "ONLY with explicit operator authorization for this fallback; needs a pi-native harness version that sys_agent_list reports as available"
+    },
+    {
+      "id": "claude-haiku-4-5",
+      "harness": "claude-native-ui",
+      "status": "latched",
+      "superseded_by": "claude-haiku-5-5",
+      "when_to_use": "Refused by latch."
+    },
+    {
+      "id": "gemini-4-neon",
+      "harness": "antigravity-native-ui",
+      "status": "current",
+      "agy_ids": [
+        "gemini-4-neon-low",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh"
+      ],
+      "relative_cost_tier": null,
+      "published_price": null,
+      "when_to_use": "no role default; equivalence fallback for frontier (xhigh) and strong (high) tiers only",
+      "availability": {
+        "source": "`agy models` on host",
+        "checked_at": "2026-11-21"
+      }
+    },
+    {
+      "id": "gemini-4-hydrogen",
+      "harness": "antigravity-native-ui",
+      "status": "current",
+      "agy_ids": [
+        "gemini-4-hydrogen-low",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-xhigh"
+      ],
+      "relative_cost_tier": null,
+      "published_price": null,
+      "when_to_use": "no role default; equivalence fallback for the balanced tier",
+      "availability": {
+        "source": "`agy models` on host",
+        "checked_at": "2026-11-21"
+      }
+    },
+    {
+      "id": "gemini-4-argon",
+      "harness": "antigravity-native-ui",
+      "status": "current",
+      "agy_ids": [
+        "gemini-4-argon-low",
+        "gemini-4-argon-medium",
+        "gemini-4-argon-high"
+      ],
+      "relative_cost_tier": null,
+      "published_price": null,
+      "when_to_use": "no role default; balanced-tier alternate (coding-leaning)",
+      "availability": {
+        "source": "`agy models` on host",
+        "checked_at": "2026-11-21"
+      }
+    },
+    {
+      "id": "gemini-3.8-flash",
+      "harness": "antigravity-native-ui",
+      "status": "current",
+      "agy_ids": [
+        "gemini-3.8-flash-low",
+        "gemini-3.8-flash-medium",
+        "gemini-3.8-flash-high"
+      ],
+      "relative_cost_tier": null,
+      "published_price": null,
+      "when_to_use": "no role default; fast-tier Gemini member is UNCLEAR (needs user OK)",
+      "availability": {
+        "source": "`agy models` on host",
+        "checked_at": "2026-11-21"
+      }
+    }
+  ],
+  "aliases": {
+    "rule": "Match the LONGEST complete version phrase, case/space/dash/dot-insensitive ('opus 5 5' = 'opus-5.5' = claude-opus-5-5, never claude-opus-5; 'sol 6.1' never gpt-6-sol). A bare family name means the CURRENT model of that family (newest wins). An explicit older version remains exact unless latched; then explain and use its declared successor. An unknown name is a resolution problem: ask, do not guess.",
+    "latest_family": {
+      "luna": "gpt-6-luna",
+      "sol": "gpt-6.1-sol",
+      "astra": "gpt-6-astra",
+      "terra": "gpt-6.1-terra",
+      "opus": "claude-opus-5-5",
+      "sonnet": "claude-sonnet-5-5",
+      "haiku": "claude-haiku-5-5",
+      "fable": "claude-fable-5-2"
+    },
+    "exact": {
+      "luna 6": "gpt-6-luna",
+      "luna six": "gpt-6-luna",
+      "luna-6": "gpt-6-luna",
+      "6 luna": "gpt-6-luna",
+      "luna 5.6": "gpt-5.6-luna",
+      "5.6 luna": "gpt-5.6-luna",
+      "sol 6.1": "gpt-6.1-sol",
+      "sol 6": "gpt-6-sol",
+      "sol 5.6": "gpt-5.6-sol",
+      "astra 6": "gpt-6-astra",
+      "terra 6.1": "gpt-6.1-terra",
+      "terra 5.6": "gpt-5.6-terra",
+      "opus 5 5": "claude-opus-5-5",
+      "opus 5.5": "claude-opus-5-5",
+      "opus 5": "claude-opus-5",
+      "sonnet 5 5": "claude-sonnet-5-5",
+      "sonnet 5.5": "claude-sonnet-5-5",
+      "sonnet 5": "claude-sonnet-5",
+      "haiku 5 5": "claude-haiku-5-5",
+      "fable 5 2": "claude-fable-5-2"
+    }
+  },
+  "revisions": [
+    {
+      "revision": 1,
+      "date": "2026-11-12",
+      "change": "initial template"
+    },
+    {
+      "revision": 2,
+      "date": "2026-11-12",
+      "change": "per-item routing, governed proposals, expanded latch"
+    },
+    {
+      "revision": 3,
+      "date": "2026-11-21",
+      "change": "Item 035 (user-requested): cross-provider equivalence tiers (fallback only when out of credit), Gemini model rows."
+    }
+  ]
+}
