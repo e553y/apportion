@@ -1,0 +1,2 @@
+before physical 1041 nonblank 910 statements 808 functions 54 semicolons 0
+after physical 793 nonblank 741 statements 797 functions 51 semicolons 32

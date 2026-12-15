@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 456" width="360" height="456" role="img" aria-label="The restart tool in ten steps: designed, built, rejected twice, fixed by the designer, accepted" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<path d="M17,30 V426" stroke="#656c76" stroke-width="2"/>
+<circle cx="17" cy="30" r="9" fill="#0d1117" stroke="#656c76" stroke-width="2"/>
+<text x="17" y="34" text-anchor="middle" font-size="11" font-weight="600" fill="#9198a1">1</text>
+<text x="38" y="27" font-size="13" font-weight="600" fill="#f0f6fc">Design</text>
+<text x="354" y="27" text-anchor="end" font-size="11" fill="#9198a1">Fable · Anthropic</text>
+<text x="38" y="43" font-size="11.5" fill="#9198a1">a request file, a regular check, one restart</text>
+<circle cx="17" cy="74" r="9" fill="#0d1117" stroke="#656c76" stroke-width="2"/>
+<text x="17" y="78" text-anchor="middle" font-size="11" font-weight="600" fill="#9198a1">2</text>
+<text x="38" y="71" font-size="13" font-weight="600" fill="#f0f6fc">Design review</text>
+<text x="354" y="71" text-anchor="end" font-size="11" fill="#9198a1">Gemini · Google</text>
+<text x="38" y="87" font-size="11.5" fill="#9198a1">real problems found; accepted with changes</text>
+<circle cx="17" cy="118" r="9" fill="#0d1117" stroke="#656c76" stroke-width="2"/>
+<text x="17" y="122" text-anchor="middle" font-size="11" font-weight="600" fill="#9198a1">3</text>
+<text x="38" y="115" font-size="13" font-weight="600" fill="#f0f6fc">Changes folded in</text>
+<text x="354" y="115" text-anchor="end" font-size="11" fill="#9198a1">Fable · Anthropic</text>
+<text x="38" y="131" font-size="11.5" fill="#9198a1">re-checked by the same reviewer: ready</text>
+<circle cx="17" cy="162" r="9" fill="#0d1117" stroke="#656c76" stroke-width="2"/>
+<text x="17" y="166" text-anchor="middle" font-size="11" font-weight="600" fill="#9198a1">4</text>
+<text x="38" y="159" font-size="13" font-weight="600" fill="#f0f6fc">Build</text>
+<text x="354" y="159" text-anchor="end" font-size="11" fill="#9198a1">Gemini · Google</text>
+<text x="38" y="175" font-size="11.5" fill="#9198a1">the builder's own tests pass</text>
+<circle cx="17" cy="206" r="10" fill="#f85149"/>
+<text x="17" y="210" text-anchor="middle" font-size="11" font-weight="600" fill="#0d1117">5</text>
+<text x="38" y="203" font-size="13" font-weight="600" fill="#f0f6fc">Check</text>
+<text x="354" y="203" text-anchor="end" font-size="11" fill="#9198a1">Codex · OpenAI</text>
+<text x="38" y="219" font-size="11.5" fill="#9198a1"><tspan font-weight="700" fill="#f85149">rejected</tspan>: a wake-up could be lost; a flaky test</text>
+<circle cx="17" cy="250" r="9" fill="#0d1117" stroke="#656c76" stroke-width="2"/>
+<text x="17" y="254" text-anchor="middle" font-size="11" font-weight="600" fill="#9198a1">6</text>
+<text x="38" y="247" font-size="13" font-weight="600" fill="#f0f6fc">Fix</text>
+<text x="354" y="247" text-anchor="end" font-size="11" fill="#9198a1">Gemini · Google</text>
+<text x="38" y="263" font-size="11.5" fill="#9198a1">most of it fixed; file reported as trimmed</text>
+<circle cx="17" cy="294" r="10" fill="#f85149"/>
+<text x="17" y="298" text-anchor="middle" font-size="11" font-weight="600" fill="#0d1117">7</text>
+<text x="38" y="291" font-size="13" font-weight="600" fill="#f0f6fc">Second check</text>
+<text x="354" y="291" text-anchor="end" font-size="11" fill="#9198a1">Codex · OpenAI</text>
+<text x="38" y="307" font-size="11.5" fill="#9198a1"><tspan font-weight="700" fill="#f85149">rejected</tspan>: four problems; the trim was mostly packing</text>
+<circle cx="17" cy="338" r="10" fill="#d29922"/>
+<text x="17" y="342" text-anchor="middle" font-size="11" font-weight="600" fill="#0d1117">8</text>
+<text x="38" y="335" font-size="13" font-weight="600" fill="#f0f6fc">Who fixes it now?</text>
+<text x="354" y="335" text-anchor="end" font-size="11" fill="#9198a1">the person</text>
+<text x="38" y="351" font-size="11.5" fill="#9198a1"><tspan font-weight="700" fill="#d29922">decided</tspan>: the designer, not the builder</text>
+<circle cx="17" cy="382" r="9" fill="#0d1117" stroke="#656c76" stroke-width="2"/>
+<text x="17" y="386" text-anchor="middle" font-size="11" font-weight="600" fill="#9198a1">9</text>
+<text x="38" y="379" font-size="13" font-weight="600" fill="#f0f6fc">Second fix</text>
+<text x="354" y="379" text-anchor="end" font-size="11" fill="#9198a1">Fable · Anthropic</text>
+<text x="38" y="395" font-size="11.5" fill="#9198a1">797 to 746 statements, nothing packed</text>
+<circle cx="17" cy="426" r="10" fill="#3fb950"/>
+<text x="17" y="430" text-anchor="middle" font-size="11" font-weight="600" fill="#0d1117">10</text>
+<text x="38" y="423" font-size="13" font-weight="600" fill="#f0f6fc">Third check</text>
+<text x="354" y="423" text-anchor="end" font-size="11" fill="#9198a1">Codex · OpenAI</text>
+<text x="38" y="439" font-size="11.5" fill="#9198a1"><tspan font-weight="700" fill="#3fb950">accepted</tspan></text>
+</svg>

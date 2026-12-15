@@ -1,0 +1,2 @@
+pre-fix-restartctl.py physical 793 nonblank 741 statements 797 functions 51 semicolon_chars 36 lines_with_2+_stmts 114
+restartctl physical 940 nonblank 821 statements 746 functions 65 semicolon_chars 5 lines_with_2+_stmts 0

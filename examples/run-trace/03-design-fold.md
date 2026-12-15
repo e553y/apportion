@@ -1,0 +1,23 @@
+# 074F — Fold of review 074R into the 074 design
+
+Fable 5.2 (warm 074 session), 2026-11-27 ~9:15 AM PST. All nine findings accepted; none declined. Files changed: `reports/074/DESIGN.md`, `reports/074/PLAN.md`, `reports/074/decisions/D74.md`.
+
+| Finding | Verdict | What changed, and where |
+|---|---|---|
+| B1 state machine (pid identity, >20 s, crash gap, no-op retry, premature `up`) | FIXED | DESIGN §5 rewritten as one line `waiting -> stopping -> starting -> up -> done` with ONE rule per state. `stopping` is logged (server pid, start time, host pid) before anything is touched; pid file line 2 must equal the port and line 1 the listener; a pid with another start time is never signalled; SIGTERM 20 s then SIGKILL 5 s; never kickstart over a live old server; server gone -> `kickstart -k`. `starting` verifies `/health`, same port, new pid, `GET /v1/hosts` online. Second start at 5 min is `kickstart -k` (max 2). DESIGN §7 rows replaced. PLAN chunk 3: D13-D15, F1-F5; chunk 1: T1, C2. |
+| B1, one point | CHANGED | Reviewer: `-k` if the host runs, bare `kickstart` if stopped. Fold: always `kickstart -k` (it starts a stopped job and replaces a running or hung one), so there is one start command and no branch. Chunk 1 C2 proves it from both states. |
+| B2 wake payload cut at 1,000 chars, not quoted | FIXED | DESIGN §6: payload is metadata only, under 900 bytes (`id`, `outcome`, `old_pid`, `new_pid`, `restarted_at`, `checks`). §2 + §6: `why` / `live` / `after` are shown only by `restartctl status`, each line prefixed with a bar and a space. PLAN chunk 2 T1, chunk 3 T1 + T5, chunk 4 paragraph. Rejected-alternatives row added (§10). |
+| M1 stderr / exit contract; babysit collision | FIXED | DESIGN §7 "Output contract": zero bytes on stderr, exit 0 in every state, called programs' output captured to the log, unexpected errors caught. `--command-argv` and full binary paths (PLAN §0, R2). The `openclaw message send` fallback is removed. DESIGN §8 + PLAN chunk 4 name BOTH babysit files; rollout reordered: R4 = babysit change, R5 = first live restart. PLAN chunk 3 T3, T4. |
+| M2 lock, busy set, month rollover, git locks | FIXED | DESIGN §2: one flock `restart/.lock` for all five commands. §3 Q1: `running`, `waiting`, `launching`; pages of 1,000 with `after` cursor and a stuck-cursor stop. Q2: this month's + last month's ledger file. Q3: `GIT_OPTIONAL_LOCKS=0`. One sentence covers all fail-closed cases: unreadable evidence is "not quiet". PLAN chunk 2 T3 + D9; chunk 3 D2b-D2d, D4b, D4c, D5b, D12, control C3. |
+| M3 overstated telling of other swarms | FIXED | DESIGN §3 known gaps, §6, §9 and card D74 Background now say: only adopted runs are told, none is adopted today, so nobody else is told until the fleet rollout; an idle coordinator waiting on a timer is not woken. |
+| M4 option b: id chicken-and-egg, replay | FIXED | DESIGN §4 b + PLAN chunk 3b: no `RST-<request id>` naming; `request --approval` records the answer's card id + fingerprint; the tick rejects a pair already used by an earlier request; replay must-DENY test added. Still built only if D74 = b. |
+| m1 harness realism, copy paths, extra tests | FIXED | PLAN chunk 1 harness: SIGTERM then SIGKILL, restart only after a non-zero exit. PLAN §0 names the three copy locations. The five requested tests are chunk 3 D13, T3, D4b, F3 and chunk 2 T3. |
+| m2 acking `refused` / `expired` events | CHANGED | Instead of a second procedure (`swarmctl wake ack`) for the manager, `restartctl done --id` closes EVERY outcome: acks the event, logs `done` after `up` or `closed` after `refused` / `expired`. DESIGN §6; PLAN chunk 2 T2 + D6; chunk 4 paragraph. |
+| m3 + answer (c): installed-runner patch | FIXED | DESIGN §3 Q3: generic import check with Omnigent's own Python, no patch hashes; §10 row. PLAN chunk 3 D5c; `config.json` gets the venv python path. |
+| Answer (a): gate for other swarms | KEPT | Quiet twice + 4 h window unchanged; the reviewer's 3.5 h longest-worker figure added to DESIGN §1; residual gap stated in §3 and on D74. |
+| Answer (b): standing permission | KEPT | D74 still recommends a; DESIGN §4 notes the reviewer agrees. |
+| Reviewer facts | ADDED | DESIGN §1: two-line pid file and port fallback; dead server under a running host; command-job stderr and auto-disable; `/v1/hosts` vs session GET; 4,417 session rows. |
+
+Complexity after the fold (DESIGN §11): still 1 script, 5 commands, 0 patches, 0 new launchd jobs. Script estimate 300 -> 350 lines; one more state file (`.lock`); states now listed (5 on the line, 4 endings).
+
+Checks: `deskctl check reports/074/decisions/D74.md` -> OK, 3,248 shown chars (`scratch/card_check.txt`); control copy without the Options section -> INCOMPLETE, exit 1 (`scratch/card_control.txt`).

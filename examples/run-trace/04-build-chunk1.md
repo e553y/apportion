@@ -1,0 +1,14 @@
+# 074-1 Synopsis
+
+Proved scratch isolation from installed Omnigent `0.18.0` source (`reports/074-1/ISOLATION.md`), built the reusable launchd-like harness (`reports/074-1/scratch_host.sh`, including safety guards refusing `:6767` and `~/.omnigent`), and validated the stop-and-start recipe end-to-end on scratch port `17676` (`reports/074-1/RECIPE.md`).
+
+Validation (all raw outputs in `reports/074-1/evidence/`):
+- **T1 x3**: 3/3 passes (`17150 -> 49763 -> 52014 -> 52930`), same port `17676`, `/health` 200, host `online` in **3.425 s, 5.513 s, 4.030 s** (`12-t1-run1.json`, `15-t1-run2.json`, `16-t1-run3.json`).
+- **T2**: Post-recipe `POST /v1/sessions/<id>/events` returned HTTP 202, changed `runner_id`, and completed turn (`POST_RESTART_OK`, `13-t2-post-recipe-turn.json`). Offline-host window probe (`/health` 200, host `offline`, `GET /v1/sessions/<id>` 200): `POST /events` blocked **40.019 s** (10 s runner wait + 30 s host reconnect wait) then returned HTTP **503** `runner_unavailable` (`18-t2-window-65s.json`, `17-t2-window-host-offline.json`).
+- **T3 & C1**: One-line edit `SCRATCH_BUNDLE_V1 -> SCRATCH_BUNDLE_V2` stayed invisible after `kickstart -k` alone (server PID unchanged `17150`, fresh session replied `SCRATCH_BUNDLE_V1`, `11-c1-kickstart-only.json`) and became visible only after the full recipe (fresh session replied `SCRATCH_BUNDLE_V2`, `14-t3-bundle-visible.json`).
+- **C2**: Dead server left host retrying `[Errno 61]` without respawning a server; `kickstart -k` recovered from retrying in **3.637 s** (`21-c2a-retrying-recovery.json`, `21b-c2a-host-log.txt`). Left alone, host retried 100 times over **291.644 s**, exited **0**, stayed stopped (`KeepAlive: {SuccessfulExit: false}`), and `kickstart -k` recovered from stopped in **3.653 s** (`22-c2b-stopped-recovery.json`).
+- **C3**: Dead PID `77147` in `local_server.pid` did not block startup; host overwrote it with `77250\n17676` and reached `online` in **2.694 s** (`19-c3-stale-pidfile.json`).
+- **Running-at-stop session**: Turn was lost; session stayed `status: "running"` with `runner_online: true` through the 90 s `RUNNER_LIVENESS_TTL_S`, then reconciled to `idle` (`last_task_error: null`) on `GET /v1/sessions?kind=any` (`20-running-session-at-stop.json`, `20b-running-session-later.txt`, `20c-running-session-post-ttl.json`).
+- **Teardown & integrity**: All scratch processes stopped (`23-stop-all.json`); `reports/074-1/live-after.txt` matches `live-before.txt` (live host PID `68209` and server PID `68249` on `:6767` unchanged; zero scratch processes or `:17676` listeners left).
+
+Files created (all under `reports/074-1/`): `ISOLATION.md`, `scratch_host.sh`, `RECIPE.md`, `live-before.txt`, `live-after.txt`, `dot-omnigent-before.txt`, `synopsis.md`, `followups.md`, `learnings.md`, `evidence/*`, `scratch/*`.
