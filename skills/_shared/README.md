@@ -48,7 +48,17 @@ user-named model: pause that item and ask, or wait for the reset. Prefer the
 same-tier partner on the other non-Google provider, then the Gemini member
 unless its confidence is UNCLEAR (that needs the user's OK). Keep the effort,
 keep verifier family different from the producer's, and record the swap as
-`equivalence.record` says; switch back when credit resets.
+`equivalence.record` says; restore the first choice when credit is back.
+The equivalence rule is standing permission for eligible out-of-credit swaps;
+the latch is separate. When an item waits for a usage reset, record the
+reported quota reset time in its todo.md item and set one timer just after it.
+After a managed context reset, do not set a second timer if the state pack
+lists this one; if the pack has a timer list without it, set it again from
+the recorded time even though the item is not in flight (if that time has
+passed, re-read usage now). On firing, re-read the relevant usage
+windows: if still dry, record the new reported reset and set one new timer;
+if credit is back, restore the first choice. Use a reported quota reset, not
+an arbitrary swarm_usage.py retry verdict, which can reflect pace holds.
 
 Aliases use the longest complete version phrase: "opus 5 5" resolves to
 `claude-opus-5-5`; bare family names use `aliases.latest_family`. Exact older

@@ -1,40 +1,28 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 518" width="360" height="518" role="img" aria-label="The loop: queue, briefing, worker, report files, review, commit, lessons, and back to the queue" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
-<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#9198a1"/></marker></defs>
-<rect x="8" y="8" width="218" height="46" rx="6" fill="none" stroke="#9198a1" stroke-width="1.5"/>
-<text x="117" y="27" text-anchor="middle" font-size="13" font-weight="600" fill="#f0f6fc">todo.md</text>
-<text x="117" y="44" text-anchor="middle" font-size="11.5" fill="#9198a1">the queue</text>
-<path stroke="#9198a1" stroke-width="1.5" fill="none" marker-end="url(#a)" d="M117,54 V84"/>
-<text x="125" y="73" font-size="11" fill="#9198a1">top item</text>
-<rect x="8" y="84" width="218" height="46" rx="6" fill="none" stroke="#9198a1" stroke-width="1.5"/>
-<text x="117" y="103" text-anchor="middle" font-size="13" font-weight="600" fill="#f0f6fc">briefing.md</text>
-<text x="117" y="120" text-anchor="middle" font-size="11.5" fill="#9198a1">the item + lessons so far</text>
-<path stroke="#9198a1" stroke-width="1.5" fill="none" marker-end="url(#a)" d="M117,130 V160"/>
-<rect x="8" y="160" width="218" height="46" rx="6" fill="none" stroke="#9198a1" stroke-width="1.5"/>
-<text x="117" y="179" text-anchor="middle" font-size="13" font-weight="600" fill="#f0f6fc">worker</text>
-<text x="117" y="196" text-anchor="middle" font-size="11.5" fill="#9198a1">one fresh session</text>
-<path stroke="#9198a1" stroke-width="1.5" fill="none" marker-end="url(#a)" d="M117,206 V236"/>
-<text x="125" y="225" font-size="11" fill="#9198a1">does it, checks it</text>
-<rect x="8" y="236" width="218" height="46" rx="6" fill="none" stroke="#9198a1" stroke-width="1.5"/>
-<text x="117" y="255" text-anchor="middle" font-size="13" font-weight="600" fill="#f0f6fc">report files, then DONE</text>
-<text x="117" y="272" text-anchor="middle" font-size="11.5" fill="#9198a1">synopsis, follow-ups, lessons</text>
-<path stroke="#9198a1" stroke-width="1.5" fill="none" marker-end="url(#a)" d="M117,282 V312"/>
-<rect x="8" y="312" width="218" height="46" rx="6" fill="none" stroke="#9198a1" stroke-width="1.5"/>
-<text x="117" y="331" text-anchor="middle" font-size="13" font-weight="600" fill="#f0f6fc">review</text>
-<text x="117" y="348" text-anchor="middle" font-size="11.5" fill="#9198a1">larger work: another maker</text>
-<path stroke="#9198a1" stroke-width="1.5" fill="none" marker-end="url(#a)" d="M117,358 V388"/>
-<text x="125" y="377" font-size="11" fill="#9198a1">accepted</text>
-<path stroke="#9198a1" stroke-width="1.5" fill="none" d="M226,335 H350"/>
-<text x="288" y="329" text-anchor="middle" font-size="11" fill="#9198a1">rejected</text>
-<rect x="8" y="388" width="218" height="46" rx="6" fill="none" stroke="#9198a1" stroke-width="1.5"/>
-<text x="117" y="407" text-anchor="middle" font-size="13" font-weight="600" fill="#f0f6fc">commit</text>
-<text x="117" y="424" text-anchor="middle" font-size="11.5" fill="#9198a1">by the coordinator only</text>
-<path stroke="#9198a1" stroke-width="1.5" fill="none" marker-end="url(#a)" d="M117,434 V464"/>
-<path stroke="#9198a1" stroke-width="1.5" fill="none" d="M226,411 H350"/>
-<text x="288" y="405" text-anchor="middle" font-size="11" fill="#9198a1">follow-ups</text>
-<rect x="8" y="464" width="218" height="46" rx="6" fill="none" stroke="#9198a1" stroke-width="1.5"/>
-<text x="117" y="483" text-anchor="middle" font-size="13" font-weight="600" fill="#f0f6fc">LEARNINGS.md</text>
-<text x="117" y="500" text-anchor="middle" font-size="11.5" fill="#9198a1">read by every later worker</text>
-<path stroke="#9198a1" stroke-width="1.5" fill="none" d="M226,487 H350"/>
-<text x="288" y="481" text-anchor="middle" font-size="11" fill="#9198a1">next item</text>
-<path stroke="#9198a1" stroke-width="1.5" fill="none" marker-end="url(#a)" d="M350,487 V31 H226"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 380" width="420" height="380" role="img" aria-label="One ready item goes to a worker, then to review, commit or re-queue. The queue and lessons feed the next item." font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<style>
+.f,.w,.u{animation:f .3s ease-out both}.w{animation:w .6s linear both}.u{animation-name:u}
+.f,.w,.u{animation-delay:calc(var(--d) - var(--t,0s))}
+@keyframes f{from{opacity:0}}
+@keyframes w{from{stroke-dashoffset:1}}
+@keyframes u{from{opacity:0;transform:translateY(8px)}}
+@media (prefers-reduced-motion:reduce){.f,.w,.u{animation:none}}
+</style>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0L10,5L0,10z" fill="#9198a1"/></marker><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0L10,5L0,10z" fill="#4493f8"/></marker></defs>
+<rect x="16" y="8" width="172" height="42" rx="6" fill="#4493f8" fill-opacity=".1" stroke="#4493f8" stroke-width="1.5"/><text x="102" y="25" font-size="13" fill="#f0f6fc" font-weight="600" text-anchor="middle" >todo.md</text><text x="102" y="42" font-size="12" fill="#9198a1" text-anchor="middle" >top ready item with hints</text>
+<rect x="232" y="8" width="172" height="42" rx="6" fill="#4493f8" fill-opacity=".1" stroke="#4493f8" stroke-width="1.5"/><text x="318" y="25" font-size="13" fill="#f0f6fc" font-weight="600" text-anchor="middle" >LEARNINGS.md</text><text x="318" y="42" font-size="12" fill="#9198a1" text-anchor="middle" >read first</text>
+<g class="f" style="--d:0.20s"><path d="M102,50V75" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#a)"/><path d="M318,50V75" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#a)"/><text x="210" y="67" font-size="12" fill="#9198a1" text-anchor="middle" >Coordinator sends the briefing</text></g>
+<g class="f" style="--d:0.40s"><rect x="88" y="77" width="244" height="42" rx="6" fill="none" stroke="#656c76" stroke-width="1.5"/><text x="210" y="94" font-size="13" fill="#f0f6fc" font-weight="600" text-anchor="middle" >A fresh worker</text><text x="210" y="111" font-size="12" fill="#9198a1" text-anchor="middle" >does the item and checks it</text></g>
+<g class="f" style="--d:0.90s"><path d="M150,119L76,139" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#a)"/><path d="M210,119V139" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#a)"/><path d="M270,119L344,139" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#a)"/></g>
+<g class="f" style="--d:1.10s"><rect x="16" y="141" width="120" height="42" rx="6" fill="none" stroke="#656c76" stroke-width="1.5"/><text x="76" y="158" font-size="13" fill="#f0f6fc" font-weight="600" text-anchor="middle" >followups.md</text><text x="76" y="175" font-size="12" fill="#9198a1" text-anchor="middle" >new work</text><rect x="150" y="141" width="120" height="42" rx="6" fill="none" stroke="#656c76" stroke-width="1.5"/><text x="210" y="158" font-size="13" fill="#f0f6fc" font-weight="600" text-anchor="middle" >synopsis.md</text><text x="210" y="175" font-size="12" fill="#9198a1" text-anchor="middle" >what changed</text><rect x="284" y="141" width="120" height="42" rx="6" fill="none" stroke="#656c76" stroke-width="1.5"/><text x="344" y="158" font-size="13" fill="#f0f6fc" font-weight="600" text-anchor="middle" >learnings.md</text><text x="344" y="175" font-size="12" fill="#9198a1" text-anchor="middle" >lessons</text></g>
+<g class="f" style="--d:1.60s"><path d="M76,183V192H344V183M210,183V211" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#a)"/><text x="221" y="206" font-size="12" fill="#f0f6fc" font-weight="600" >then DONE</text></g>
+<g class="f" style="--d:1.80s"><rect x="16" y="213" width="388" height="52" rx="6" fill="none" stroke="#656c76" stroke-width="1.5"/><text x="210" y="229" font-size="13" fill="#f0f6fc" font-weight="600" text-anchor="middle" >The coordinator reviews the reports and the change</text><text x="210" y="245" font-size="12" fill="#9198a1" text-anchor="middle" >With the full setup, designs and larger builds</text><text x="210" y="259" font-size="12" fill="#9198a1" text-anchor="middle" >also go to a reviewer from another maker.</text></g>
+<g class="f" style="--d:2.40s"><path d="M210,265V286" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#a)"/><text x="221" y="280" font-size="12" fill="#9198a1" >accepted</text><path d="M76,265V286" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#a)"/><text x="87" y="280" font-size="12" fill="#9198a1" >re-queue</text></g>
+<g class="f" style="--d:2.50s"><rect x="150" y="288" width="120" height="42" rx="6" fill="none" stroke="#656c76" stroke-width="1.5"/><text x="210" y="313.5" font-size="13" fill="#f0f6fc" font-weight="600" text-anchor="middle" >commit</text></g>
+<g class="f" style="--d:2.80s"><path d="M150,309H138" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#a)"/></g>
+<g class="f" style="--d:2.80s"><rect x="16" y="288" width="120" height="42" rx="6" fill="#4493f8" fill-opacity=".1" stroke="#4493f8" stroke-width="1.5"/><text x="76" y="305" font-size="13" fill="#f0f6fc" font-weight="600" text-anchor="middle" >todo.md</text><text x="76" y="322" font-size="12" fill="#9198a1" text-anchor="middle" >status + follow-ups</text></g>
+<g class="f" style="--d:3.20s"><path d="M344,265V286" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#a)"/></g>
+<g class="f" style="--d:3.30s"><rect x="284" y="288" width="120" height="42" rx="6" fill="#4493f8" fill-opacity=".1" stroke="#4493f8" stroke-width="1.5"/><text x="344" y="305" font-size="13" fill="#f0f6fc" font-weight="600" text-anchor="middle" >LEARNINGS.md</text><text x="344" y="322" font-size="12" fill="#9198a1" text-anchor="middle" >lessons to keep</text></g>
+<g class="f" style="--d:3.90s"><path d="M16,309H6V29H15" fill="none" stroke="#4493f8" stroke-width="1.5" marker-end="url(#m)"/><path d="M404,309H414V29H405" fill="none" stroke="#4493f8" stroke-width="1.5" marker-end="url(#m)"/></g>
+<text x="210" y="350" font-size="12.5" fill="#f0f6fc" font-weight="600" text-anchor="middle" class="f" style="--d:4.30s">The next worker starts from both files.</text>
+<text x="210" y="369" font-size="12" fill="#9198a1" text-anchor="middle" class="f" style="--d:4.50s">System lessons are also proposed for other runs.</text>
 </svg>

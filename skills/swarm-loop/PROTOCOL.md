@@ -310,7 +310,9 @@ When the user says anything about model/harness/effort, edit todo Routing
 or the applicable worker override in the same turn, preserving their quote.
 At dispatch read only those queue lines. The latch overrides older exact
 requests: explain, then use its declared successor. Unknown names or quota
-failures need clarification or an already authorized fallback, never guessing.
+failures need clarification or an already authorized fallback (for exhausted credit,
+the shared README's equivalence rule is that authorization, except for a
+user-named model).
 On resume/exit close attempts and run `swarmctl run audit --run RUN`.
 
 A latched request must change the executable model field in the affected

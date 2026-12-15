@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 396" width="420" height="396" role="img" aria-label="A managed reset rebuilds context in the same session from run files and stored user messages" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<style>
+.f,.w,.u{animation:f .3s ease-out both}.w{animation:w .6s linear both}.u{animation-name:u}
+.f,.w,.u{animation-delay:calc(var(--d) - var(--t,0s))}
+@keyframes f{from{opacity:0}}
+@keyframes w{from{stroke-dashoffset:1}}
+@keyframes u{from{opacity:0;transform:translateY(8px)}}
+@media (prefers-reduced-motion:reduce){.f,.w,.u{animation:none}}
+</style>
+<text x="16" y="16" font-size="13" fill="#1f2328" font-weight="600" >Before a reset at successful turn end</text>
+<text x="404" y="16" font-size="12" fill="#59636e" text-anchor="end" >Default thresholds</text>
+<rect class="f" style="--d:0.10s" x="16.0" y="28" width="32.6" height="22" fill="#59636e" fill-opacity=".35"/>
+<rect class="f" style="--d:0.18s" x="50.1" y="28" width="12.5" height="22" fill="#59636e" fill-opacity=".55"/>
+<rect class="f" style="--d:0.26s" x="64.1" y="28" width="20.2" height="22" fill="#59636e" fill-opacity=".35"/>
+<rect class="f" style="--d:0.34s" x="85.8" y="28" width="10.9" height="22" fill="#59636e" fill-opacity=".55"/>
+<rect class="f" style="--d:0.42s" x="98.3" y="28" width="26.4" height="22" fill="#59636e" fill-opacity=".35"/>
+<rect class="f" style="--d:0.50s" x="126.2" y="28" width="15.6" height="22" fill="#59636e" fill-opacity=".55"/>
+<rect class="f" style="--d:0.58s" x="143.3" y="28" width="23.3" height="22" fill="#59636e" fill-opacity=".35"/>
+<rect class="f" style="--d:0.66s" x="168.1" y="28" width="12.5" height="22" fill="#59636e" fill-opacity=".55"/>
+<rect class="f" style="--d:0.74s" x="182.1" y="28" width="18.7" height="22" fill="#59636e" fill-opacity=".35"/>
+<rect class="f" style="--d:0.82s" x="202.2" y="28" width="14.0" height="22" fill="#59636e" fill-opacity=".55"/>
+<rect class="f" style="--d:0.90s" x="217.8" y="28" width="21.8" height="22" fill="#59636e" fill-opacity=".35"/>
+<rect class="f" style="--d:0.98s" x="241.0" y="28" width="15.6" height="22" fill="#59636e" fill-opacity=".55"/>
+<rect x="16" y="28" width="388" height="22" fill="none" stroke="#afb8c1"/>
+<path d="M248.8,22V56M404,22V56" stroke="#9a6700" stroke-width="2"/>
+<text x="16" y="69" font-size="12" fill="#9a6700" font-weight="600" >150k tokens · soft</text>
+<text x="16" y="84" font-size="12" fill="#59636e" >Matching checkpoint, no work in flight</text>
+<text x="16" y="98" font-size="12" fill="#59636e" >turn gap after a prior reset</text>
+<text x="404" y="69" font-size="12" fill="#9a6700" font-weight="600" text-anchor="end" >250k tokens · hard</text>
+<text x="404" y="84" font-size="12" fill="#59636e" text-anchor="end" >Even with work in flight</text>
+<rect x="16" y="108" width="164" height="140" rx="6" fill="none" stroke="#0969da" stroke-width="1.5"/>
+<text x="28" y="126" font-size="13" fill="#1f2328" font-weight="600" >run folder</text>
+<text x="28" y="145" font-size="12.5" fill="#0969da" >GOAL.md</text>
+<text x="28" y="163" font-size="12.5" fill="#0969da" >todo.md</text>
+<text x="28" y="181" font-size="12.5" fill="#0969da" >USER-RULES.md</text>
+<text x="28" y="199" font-size="12.5" fill="#0969da" >attempts.jsonl</text>
+<text x="28" y="217" font-size="12.5" fill="#0969da" >LEARNINGS.md</text>
+<text x="28" y="235" font-size="12.5" fill="#0969da" >reports/</text>
+<rect x="16" y="256" width="164" height="38" rx="6" fill="none" stroke="#0969da" stroke-width="1.5"/>
+<text x="28" y="272" font-size="12.5" fill="#0969da" >stored user messages</text>
+<text x="28" y="286" font-size="12.5" fill="#0969da" >from this session</text>
+<g class="f" style="--d:1.30s" stroke="#0969da" stroke-width="2" fill="none"><path d="M184,179H214M208,173L215,179L208,185M184,279H214M208,273L215,279L208,285"/></g>
+<rect class="f" style="--d:1.40s" x="220" y="108" width="184" height="186" rx="6" fill="#0969da" fill-opacity=".1" stroke="#0969da" stroke-width="1.5"/>
+<text x="232" y="126" font-size="13" fill="#1f2328" font-weight="600" class="f" style="--d:1.40s">state pack</text>
+<text x="232" y="145" font-size="12.5" fill="#1f2328" class="u" style="--d:1.70s">the goal, your rules</text>
+<text x="232" y="165" font-size="12.5" fill="#1f2328" class="u" style="--d:1.88s">recorded questions</text>
+<text x="232" y="185" font-size="12.5" fill="#1f2328" class="u" style="--d:2.06s">stored user messages</text>
+<text x="232" y="205" font-size="12.5" fill="#1f2328" class="u" style="--d:2.24s">lessons (excerpts)</text>
+<text x="232" y="225" font-size="12.5" fill="#1f2328" class="u" style="--d:2.42s">work in flight</text>
+<text x="232" y="245" font-size="12.5" fill="#1f2328" class="u" style="--d:2.60s">the open queue</text>
+<text x="232" y="265" font-size="12.5" fill="#1f2328" class="u" style="--d:2.78s">recent synopses</text>
+<text x="404" y="310" font-size="12" fill="#59636e" text-anchor="end" class="f" style="--d:2.24s">selected excerpts in the pack</text>
+<text x="16" y="310" font-size="12" fill="#59636e" class="f" style="--d:3.00s">built by a script, not a model</text>
+<g class="f" style="--d:3.30s">
+<text x="16" y="336" font-size="13" fill="#1f2328" font-weight="600" >After: same session, new context</text>
+<rect x="16" y="348" width="388" height="22" fill="none" stroke="#afb8c1"/>
+<path d="M248.8,342V372M404,342V372" stroke="#9a6700" stroke-width="2"/></g>
+<rect class="u" style="--d:3.60s" x="16" y="348" width="93" height="22" fill="#0969da"/>
+<text x="16" y="386" font-size="12" fill="#0969da" font-weight="600" class="f" style="--d:3.70s">start + pack</text>
+<text x="136" y="386" font-size="12" fill="#59636e" class="f" style="--d:3.70s">60k example, varies with pack size</text>
+<text x="404" y="336" font-size="12" fill="#59636e" text-anchor="end" class="f" style="--d:4.20s">room to keep working</text>
+<rect class="f" style="--d:4.20s" x="110.5" y="348" width="16" height="22" fill="#59636e" fill-opacity=".45"/>
+</svg>

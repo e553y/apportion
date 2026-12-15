@@ -109,7 +109,8 @@ the fresh briefing header and `[att:<id>]` session title. Launch with the
 explicit model at creation, then `attempt link` to the session id. Never
 copy a previous briefing. A latched model uses its declared successor after
 explaining the latch; unknown/unavailable choices require an authorized
-fallback or clarification.
+fallback or clarification. For exhausted credit, the shared README's
+equivalence rule authorizes the fallback, except for a user-named model.
 
 **At every review:** read the diff/artifact and actual validation output,
 then `swarmctl attempt close` with outcome and acceptance basis. DONE closes

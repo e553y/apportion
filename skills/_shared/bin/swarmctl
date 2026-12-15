@@ -2754,7 +2754,7 @@ def build_state_pack(run, budget=PACK_DEFAULT_BUDGET, voice=None, mode="pack", e
                       "in-flight item with no DONE.")
     elif timers is not None:
         timer_rule = ("Timers and async waits survive this reset (they live in the runner): the pending ones are listed in "
-                      "section 6. Do NOT re-arm a listed timer; re-arm a wait only for an in-flight item that has no listed timer.")
+                      "section 6. Do NOT re-arm a listed timer; re-arm a wait for an in-flight item with no listed timer, or one recheck for a usage-reset waiting item missing from the list.")
     else:
         timer_rule = ("Timers and async waits survive a reset, but no timer list was supplied with this pack: do not set a "
                       "second timer for a wait you may already have; re-check DONE on disk instead.")

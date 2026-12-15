@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 328" width="420" height="328" role="img" aria-label="Illustration of context resets, lasting lessons and possible reuse in a related run" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<style>
+.f,.w,.u{animation:f .3s ease-out both}.w{animation:w .6s linear both}.u{animation-name:u}
+.f,.w,.u{animation-delay:calc(var(--d) - var(--t,0s))}
+@keyframes f{from{opacity:0}}
+@keyframes w{from{stroke-dashoffset:1}}
+@keyframes u{from{opacity:0;transform:translateY(8px)}}
+@media (prefers-reduced-motion:reduce){.f,.w,.u{animation:none}}
+</style>
+<text x="16" y="16" font-size="13" fill="#f0f6fc" font-weight="600" >Coordinator's context</text>
+<text x="404" y="16" font-size="12" fill="#9198a1" text-anchor="end" >Illustrative example</text>
+<text x="16" y="36" font-size="12" fill="#d29922" font-weight="600" >soft reset threshold</text>
+<text x="404" y="36" font-size="12" fill="#9198a1" text-anchor="end" >checkpoint · no work in flight · turn gap</text>
+<path d="M16,48H404" stroke="#d29922" stroke-width="1.5" stroke-dasharray="4 4"/>
+<path d="M16,116H270M292,116H392M16,228H270M292,228H392" stroke="#656c76" stroke-width="1"/>
+<path class="w" style="--d:0.20s" d="M16,102L94,45" pathLength="1" stroke-dasharray="1" fill="none" stroke="#f0f6fc" stroke-width="2"/>
+<path class="f" style="--d:0.80s" d="M94,45V89" stroke="#f0f6fc" stroke-width="2" stroke-dasharray="2 3"/>
+<path class="w" style="--d:1.10s" d="M94,89L172,45" pathLength="1" stroke-dasharray="1" fill="none" stroke="#f0f6fc" stroke-width="2"/>
+<path class="f" style="--d:1.70s" d="M172,45V89" stroke="#f0f6fc" stroke-width="2" stroke-dasharray="2 3"/>
+<path class="w" style="--d:2.00s" d="M172,89L250,45" pathLength="1" stroke-dasharray="1" fill="none" stroke="#f0f6fc" stroke-width="2"/>
+<path class="f" style="--d:2.60s" d="M250,45V89" stroke="#f0f6fc" stroke-width="2" stroke-dasharray="2 3"/>
+<path class="w" style="--d:2.90s;animation-duration:.3s" d="M250,89L270,78" pathLength="1" stroke-dasharray="1" fill="none" stroke="#f0f6fc" stroke-width="2"/>
+<path class="w" style="--d:3.50s" d="M292,102L352,45" pathLength="1" stroke-dasharray="1" fill="none" stroke="#f0f6fc" stroke-width="2"/>
+<path class="f" style="--d:4.10s" d="M352,45V89" stroke="#f0f6fc" stroke-width="2" stroke-dasharray="2 3"/>
+<path class="w" style="--d:4.40s;animation-duration:.3s" d="M352,89L392,66" pathLength="1" stroke-dasharray="1" fill="none" stroke="#f0f6fc" stroke-width="2"/>
+<rect class="f" style="--d:0.30s" x="16" y="222" width="18.5" height="6" fill="#4493f8" fill-opacity=".8"/>
+<rect class="f" style="--d:0.45s" x="35.5" y="216" width="18.5" height="12" fill="#4493f8" fill-opacity=".8"/>
+<rect class="f" style="--d:0.60s" x="55" y="216" width="18.5" height="12" fill="#4493f8" fill-opacity=".8"/>
+<rect class="f" style="--d:0.75s" x="74.5" y="208" width="18.5" height="20" fill="#4493f8" fill-opacity=".8"/>
+<rect class="f" style="--d:1.20s" x="94" y="202" width="18.5" height="26" fill="#4493f8" fill-opacity=".8"/>
+<rect class="f" style="--d:1.35s" x="113.5" y="202" width="18.5" height="26" fill="#4493f8" fill-opacity=".8"/>
+<rect class="f" style="--d:1.50s" x="133" y="194" width="18.5" height="34" fill="#4493f8" fill-opacity=".8"/>
+<rect class="f" style="--d:1.65s" x="152.5" y="188" width="18.5" height="40" fill="#4493f8" fill-opacity=".8"/>
+<rect class="f" style="--d:2.10s" x="172" y="182" width="18.5" height="46" fill="#4493f8" fill-opacity=".8"/>
+<rect class="f" style="--d:2.25s" x="191.5" y="182" width="18.5" height="46" fill="#4493f8" fill-opacity=".8"/>
+<rect class="f" style="--d:2.40s" x="211" y="174" width="18.5" height="54" fill="#4493f8" fill-opacity=".8"/>
+<rect class="f" style="--d:2.55s" x="230.5" y="168" width="18.5" height="60" fill="#4493f8" fill-opacity=".8"/>
+<rect class="f" style="--d:3.00s" x="250" y="164" width="18.5" height="64" fill="#4493f8" fill-opacity=".8"/>
+<rect class="f" style="--d:3.30s" x="292" y="202" width="99" height="26" fill="#4493f8"/>
+<rect class="f" style="--d:3.65s" x="312" y="194" width="19" height="8" fill="#4493f8" fill-opacity=".8"/>
+<rect class="f" style="--d:3.80s" x="332" y="194" width="19" height="8" fill="#4493f8" fill-opacity=".8"/>
+<rect class="f" style="--d:4.40s" x="352" y="186" width="19" height="16" fill="#4493f8" fill-opacity=".8"/>
+<rect class="f" style="--d:4.55s" x="372" y="180" width="19" height="22" fill="#4493f8" fill-opacity=".8"/>
+<path class="f" style="--d:0.80s" d="M94,206V98M89,103L94,97L99,103" stroke="#4493f8" stroke-width="2" fill="none"/>
+<text x="104" y="138" font-size="12" fill="#4493f8" font-weight="600" class="f" style="--d:0.80s">state pack</text>
+<text x="16" y="246" font-size="13" fill="#f0f6fc" font-weight="600" >Lessons</text>
+<text x="74" y="246" font-size="12" fill="#4493f8" >kept across context resets</text>
+<text x="342" y="143" font-size="12" fill="#4493f8" font-weight="600" text-anchor="middle" class="f" style="--d:3.30s">selected earlier</text>
+<text x="342" y="157" font-size="12" fill="#4493f8" font-weight="600" text-anchor="middle" class="f" style="--d:3.30s">lessons</text>
+<path class="f" style="--d:3.30s" d="M397,202h5v26h-5M402,202V151H389" fill="none" stroke="#4493f8"/>
+<g class="f" style="--d:3.10s" stroke="#4493f8" stroke-width="2" fill="none"><path d="M272,170C282,172 286,182 287,194M281,189L287,196L292,188"/></g>
+<g class="f" style="--d:0.80s"><circle cx="110" cy="60" r="8.5" fill="#f0f6fc"/><text x="110" y="64" text-anchor="middle" font-size="11" font-weight="700" fill="#0d1117">1</text></g>
+<g class="f" style="--d:0.60s"><circle cx="45" cy="198" r="8.5" fill="#f0f6fc"/><text x="45" y="202" text-anchor="middle" font-size="11" font-weight="700" fill="#0d1117">2</text></g>
+<g class="f" style="--d:3.10s"><circle cx="290" cy="166" r="8.5" fill="#f0f6fc"/><text x="290" y="170" text-anchor="middle" font-size="11" font-weight="700" fill="#0d1117">3</text></g>
+<text x="292" y="246" font-size="13" fill="#f0f6fc" font-weight="600" >a related run</text>
+<circle cx="24.5" cy="270" r="8.5" fill="#f0f6fc"/>
+<text x="24.5" y="274" font-size="11" fill="#0d1117" font-weight="700" text-anchor="middle" >1</text>
+<text x="42" y="274" font-size="12.5" fill="#f0f6fc" >A reset replaces the old context with a state pack.</text>
+<circle cx="24.5" cy="291" r="8.5" fill="#f0f6fc"/>
+<text x="24.5" y="295" font-size="11" fill="#0d1117" font-weight="700" text-anchor="middle" >2</text>
+<text x="42" y="295" font-size="12.5" fill="#f0f6fc" >Closed items can leave lessons in the run folder.</text>
+<circle cx="24.5" cy="312" r="8.5" fill="#f0f6fc"/>
+<text x="24.5" y="316" font-size="11" fill="#0d1117" font-weight="700" text-anchor="middle" >3</text>
+<text x="42" y="316" font-size="12.5" fill="#f0f6fc" >A related run can start with lessons that still apply.</text>
+</svg>

@@ -198,7 +198,23 @@ If the resolved model is unavailable (quota exhausted, `400 unsupported`,
 startup failure), do not silently switch model or provider. Use an
 alternate only when the user authorized that fallback and its trigger
 happened (record both in the receipt); otherwise tell the user and continue
-independent items. The `swarm-worker-deepseek-flash` pi worker
+independent items. One exception: when the chosen model’s provider is out
+of credit, the registry’s `equivalence.rule` is standing permission for the
+same-tier swaps it allows (read that rule then, and record the swap). A model
+the user named is not swapped: ask the user or wait for the reset. The latch
+is separate.
+
+When an item waits for a usage reset, record the reported quota reset time
+in its todo.md item and set one timer just after it. After a managed context
+reset, do not set a second timer if the state pack lists this one; if the
+pack has a timer list without it, set it again from the recorded time even
+though the item is not in flight (if that time has passed, re-read usage
+now). When it fires, re-read the relevant usage windows: if still dry,
+record the new reported reset and set one new timer; if credit is back,
+restore the first choice. Use a reported quota reset, not an arbitrary
+swarm_usage.py retry verdict, which can reflect pace holds.
+
+The `swarm-worker-deepseek-flash` pi worker
 (`config_path="coordinator/workers/deepseek-flash"` — the DIRECTORY) is
 one such user-authorizable fallback; its OpenRouter credential comes from
 omnigent's secret store (`keychain:openrouter`), never a config file. See
@@ -227,8 +243,9 @@ resuming the run.
   linked attempt first; fold an `UNFOLDED COMPLETION` before anything else;
   never re-dispatch an item whose attempt is linked and has no `DONE`.
 - **Timers listed in the pack are NOT re-armed.** They survived the reset in
-  the runner. Re-arm a wait only for an in-flight item that has no listed
-  timer. A pack that says no timer list was supplied: do not add a second
+  the runner. Re-arm a wait for an in-flight item that has no listed timer, or
+  one recheck for a usage-reset waiting item missing from a supplied list.
+  A pack that says no timer list was supplied: do not add a second
   timer, re-check `DONE` on disk instead. `STATE.md` read by a new session
   carries no timers: there, re-arm a wait for each in-flight item without
   `DONE`.

@@ -1,21 +1,15 @@
 # apportion
 
-A queue for long coding work: one fresh agent per item, review by a model from another maker, a person
-holding the keys.
+A queue for long coding work: one fresh agent per item, review by a model from another maker, a person holding the keys.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/restart-story-dark.svg">
-  <img src="docs/restart-story.svg" alt="Ten steps. Fable designs a restart tool, Gemini reviews the design and builds it. Codex rejects the build, Gemini fixes it, Codex rejects it again. The person gives the next fix to the designer. Fable fixes it and Codex accepts it.">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/memory-dark.svg">
+  <img src="docs/memory.svg" width="640" alt="In the first illustrative run, the coordinator’s context grows and drops three times as state packs replace it. The related run shows one reset. At a successful turn end, a soft reset needs a matching checkpoint and no work in flight. After a previous reset, the configured number of turns must also have passed. Closed items can add lessons to the run folder. Those lessons survive context resets. When long-task-swarm or the bundled Omnigent coordinator finds a closely related prior run, it can select earlier lessons for the new run.">
 </picture>
 
-That is how this system built the tool that restarts its own server. The builder's tests were green both
-times Codex said no. The second time, the reported trim was mostly lines packed together. After two failed
-checks the system stopped and asked me. I gave the fix to the designer: the code went from 797 to 746
-statements, and the third check passed. The cleaned trace of that run is in
-[`examples/run-trace/`](examples/run-trace/).
+The curves illustrate a bound coordinator in the [full setup](docs/full-setup.md). At a successful turn end, a soft reset needs a matching checkpoint and no work in flight. After a previous reset, the configured number of turns must also have passed. When long-task-swarm or the bundled Omnigent coordinator finds a closely related prior run, it can select earlier lessons for the new run. [How it works](docs/memory.md)
 
-The code in this repository was written by coding agents running under this system. I designed, directed
-and verified it.
+The code in this repository was written by coding agents running under this system. I designed, directed and verified it.
 
 It ships as two Claude Code skills ([quick start](#quick-start)) and an optional fuller setup on Omnigent.
 
@@ -32,15 +26,25 @@ person. In my runs, pushes, logins, secrets and anything that costs money stay w
 for me can go to one inbox as a card with options and a recommendation.
 
 - **Budget.** A worker's provider meters are read when the worker starts and finishes, against one pace rule
-  per week. Today the result is advice. It is logged and shown, and it does not block a start.
+  per week. Today the result is advice: it is logged and does not block a start. [When worker credit runs out](docs/usage.md).
 - **Routing.** Every item has a role and a size. A registry sets the default model per role, the run's queue
   can override it, and a latch lists models that must never be dispatched. In my runs, small builds try a
   cheaper model first.
 - **Lessons.** A worker writes down what surprised it and the next worker reads it. Between projects, 31
   lessons are shared. They were last published on Nov 23, and publishing has been paused since Nov 25.
 
-Names: the repository is `apportion`, the CLI `swarmctl`, the skills `swarm-loop` and `long-task-swarm`, the
-coordinator agent `swarm`.
+## An example: it built its own restart tool
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/restart-story-dark.svg">
+  <img src="docs/restart-story.svg" alt="Ten steps. Fable designs a restart tool, Gemini reviews the design and builds it. Codex rejects the build, Gemini fixes it, Codex rejects it again. The person gives the next fix to the designer. Fable fixes it and Codex accepts it.">
+</picture>
+
+That is how this system built the tool that restarts its own server. The builder's tests were green both
+times Codex said no. The second time, the reported trim was mostly lines packed together. After two failed
+checks the system stopped and asked me. I gave the fix to the designer: the code went from 797 to 746
+statements, and the third check passed. The cleaned trace of that run is in
+[`examples/run-trace/`](examples/run-trace/).
 
 ## Quick start
 
@@ -93,5 +97,4 @@ endorsed by Databricks or the Omnigent project.
 
 Apache-2.0, the same license as Omnigent. `NOTICE` carries Omnigent's own notice for the patched files.
 The history starts with the public release. An earlier version of the two skills is at
-[`e553y/long-horizon-task-skills`](https://github.com/e553y/long-horizon-task-skills) (MIT). It is no
-longer updated.
+[`e553y/long-horizon-task-skills`](https://github.com/e553y/long-horizon-task-skills) (MIT). It is no longer updated.

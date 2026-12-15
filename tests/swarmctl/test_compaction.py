@@ -542,7 +542,8 @@ def run(CTL, work, check):
               and st2["ledger_messages"] == 1 and st2["voice_excluded_ids"] == ["item_bbb"], s4)
         check("pack options: --timers lists pending timers in section 6 and checklist says do not re-arm",
               "tmr_1" in s6 and "async_2" in s6 and "do NOT re-arm" in s6
-              and "Do NOT re-arm a listed timer" in section(out2, 1) and st2["timers"] == 2, s6[-500:])
+              and "Do NOT re-arm a listed timer" in section(out2, 1)
+              and "one recheck for a usage-reset waiting item missing from the list" in section(out2, 1) and st2["timers"] == 2, s6[-500:])
         (work / "timers-empty.json").write_text("[]", encoding="utf-8")
         out3, st3, _ = pack(r, "--timers", work / "timers-empty.json")
         check("pack options: --timers empty list prints '(none pending)'", "(none pending)" in section(out3, 6) and st3["timers"] == 0)
