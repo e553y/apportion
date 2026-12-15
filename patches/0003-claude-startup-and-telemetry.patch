@@ -1,0 +1,163 @@
+Omnigent 0.18.0 patch 0003: Shorter Claude start-up, and turn telemetry (base: Omnigent 0.18.0, upstream tag v0.18.0)
+Modified by e553y.
+
+Apache-2.0 Section 4(b) notice of changes:
+  The 3 existing files listed below were modified from upstream Omnigent 0.18.0
+  (upstream tag v0.18.0, Copyright Databricks, Inc., licensed under Apache-2.0)
+  by e553y.
+  All modifications are distributed under the Apache License, Version 2.0.
+
+Summary:
+  Lets the Claude SDK executor start coordinators with strict MCP config (only
+  Omnigent's own tool servers load) and fewer setting sources. Reports
+  per-turn API call count, first-call cache reads, and history replay status
+  through harness scaffolding and server usage schemas.
+
+Target version: 0.18.0
+Files (3):
+# MANIFEST_FORMAT: FILE <relpath> <before_sha256|ABSENT> <after_sha256>
+# FILE omnigent/inner/claude_sdk_executor.py e10ba07a9dfa17aa68b3a40e47287eca6335ad7dd8e43e33a83df240cd6e4338 3f4dc86bba41d1c9942eac1640ab4b29c8055277c4dcb5edb284684f9c2aed7c
+# FILE omnigent/runtime/harnesses/_scaffold.py b4984fce617210a06c995047d1b0c0fdf0a02db94f71a37874ab82bdfc9eed58 6127762ac063b5765f99b89fd556cacb140cb007377d5af3e27bec36097fbc2f
+# FILE omnigent/server/schemas.py 673e4200df1178658aef7d68aeea2fcbe9b118d950afaf7dbdb1093d19957ed3 2eaebd1cab6fee2743b23f6ea1e9857ea51724502c9371d15b4c7302e7a8c939
+
+--- a/omnigent/inner/claude_sdk_executor.py
++++ b/omnigent/inner/claude_sdk_executor.py
+@@ -740,6 +740,35 @@
+         "context_tokens": ctx_in + ctx_cc + ctx_cr,
+         "model": model,
+     }
++
++
++_STRICT_MCP_ENV = "OMNIGENT_CLAUDE_SDK_STRICT_MCP_CONFIG"
++_SETTING_SOURCES_ENV = "OMNIGENT_CLAUDE_SDK_SETTING_SOURCES"
++_KNOWN_SETTING_SOURCES = frozenset({"user", "project", "local"})
++
++
++def _coordinator_extra_args(base: dict[str, str | None]) -> dict[str, str | None]:
++    """CLI extra args plus ``--strict-mcp-config`` when the harness env asks for it.
++
++    The runner sets the env for agents whose spec opts into the coordinator
++    start-context trim, so only Omnigent's own ``--mcp-config`` servers load.
++    """
++    args = dict(base)
++    if os.environ.get(_STRICT_MCP_ENV) == "1":
++        args["strict-mcp-config"] = None
++    return args
++
++
++def _coordinator_setting_sources() -> list[str] | None:
++    """Setting sources from the harness env (e.g. ``"user"``), or ``None`` when unset."""
++    raw = os.environ.get(_SETTING_SOURCES_ENV)
++    if raw is None:
++        return None
++    sources = [part.strip() for part in raw.split(",") if part.strip()]
++    if any(part not in _KNOWN_SETTING_SOURCES for part in sources):
++        logger.warning("ignoring %s=%r: unknown setting source", _SETTING_SOURCES_ENV, raw)
++        return None
++    return sources
+ 
+ 
+ def _sandbox_disabled_by_env() -> bool:
+@@ -2524,6 +2553,16 @@
+             messages,
+             resume_session=resume_session,
+         )
++        # Reported on the turn's usage so the runner can see a replay it could
++        # not predict (inner CLI evicted, client closed by a failed turn). Same
++        # condition as ``_build_prompt``'s fresh-client replay.
++        history_replayed = (
++            not resume_session
++            and len(messages) > 1
++            and sum(m.get("role") == "user" for m in messages) > 1
++        )
++        api_calls = 0
++        first_call_cache_read: int | None = None
+         if not prompt:
+             # Resumed sessions can have nothing new to say; signal turn
+             # completion with no assistant text instead of an empty string.
+@@ -2675,7 +2714,7 @@
+             "include_hook_events": True,
+             "skills": resolved.skills,
+             "plugins": bundle_plugins,
+-            "extra_args": {"no-session-persistence": None},
++            "extra_args": _coordinator_extra_args({"no-session-persistence": None}),
+             "max_buffer_size": 10 * 1024 * 1024,
+         }
+         # Only forward ``setting_sources`` when explicitly set.
+@@ -2689,6 +2728,9 @@
+         # branch).
+         if resolved.setting_sources is not None:
+             options_kwargs["setting_sources"] = resolved.setting_sources
++        elif (trimmed_sources := _coordinator_setting_sources()) is not None:
++            # Start-context trim for swarm coordinators (spec params.compaction.cli_trim).
++            options_kwargs["setting_sources"] = trimmed_sources
+         try:
+             reasoning_effort = validate_effort(
+                 cfg.extra.get("reasoning_effort"), "Claude Agent SDK", CLAUDE_EFFORTS
+@@ -3002,10 +3044,15 @@
+                             # ``ResultMessage.usage``'s cumulative sum across
+                             # every tool-loop iteration.
+                             msg_obj = evt.get("message")
++                            api_calls += 1
+                             if isinstance(msg_obj, dict):
+                                 call_usage = msg_obj.get("usage")
+                                 if isinstance(call_usage, dict) and call_usage:
+                                     last_call_usage = call_usage
++                                    if first_call_cache_read is None:
++                                        first_call_cache_read = (
++                                            call_usage.get("cache_read_input_tokens") or 0
++                                        )
+                             continue
+ 
+                         if evt_type == "content_block_start":
+@@ -3373,6 +3420,13 @@
+         # whenever it runs.
+         if turn_usage is None:
+             turn_usage = _usage_from_observed_call(last_call_usage, observed_model or model)
++        if turn_usage is not None:
++            turn_usage = {
++                **turn_usage,
++                "api_calls": api_calls,
++                "first_call_cache_read_tokens": first_call_cache_read,
++                "history_replayed": history_replayed,
++            }
+ 
+         if terminal_error:
+             if compaction_occurred and claude_session_id:
+--- a/omnigent/runtime/harnesses/_scaffold.py
++++ b/omnigent/runtime/harnesses/_scaffold.py
+@@ -1931,6 +1931,9 @@
+                 # Authoritative per-turn cost reported by the harness (e.g. Copilot
+                 # AI credits); preferred over the catalog estimate. None if absent.
+                 cost_usd=u.get("cost_usd"),
++                api_calls=u.get("api_calls"),
++                first_call_cache_read_tokens=u.get("first_call_cache_read_tokens"),
++                history_replayed=u.get("history_replayed"),
+             )
+         response = ResponseObject(
+             id=ctx.response_id,
+--- a/omnigent/server/schemas.py
++++ b/omnigent/server/schemas.py
+@@ -904,6 +904,12 @@
+         it in preference to the catalog token-price estimate; ``None``
+         when the harness doesn't report a cost (the common case, where
+         cost is computed from token counts x catalog pricing).
++    :param api_calls: LLM API calls the harness made in this turn, e.g. ``4``;
++        ``None`` when not reported.
++    :param first_call_cache_read_tokens: Prompt-cache reads of the turn's first
++        API call, e.g. ``4114``; shows how much of a rebuilt context was cached.
++    :param history_replayed: ``True`` when a fresh harness client replayed the
++        stored history this turn; ``None`` when the harness doesn't report it.
+     """
+ 
+     input_tokens: int = 0
+@@ -915,6 +921,9 @@
+     cache_creation_input_tokens: int = 0
+     model: str | None = None
+     cost_usd: float | None = None
++    api_calls: int | None = None
++    first_call_cache_read_tokens: int | None = None
++    history_replayed: bool | None = None
+ 
+ 
+ class ErrorDetail(BaseModel):

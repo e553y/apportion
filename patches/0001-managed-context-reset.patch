@@ -1,0 +1,1765 @@
+Omnigent 0.18.0 patch 0001: Managed context reset (base: Omnigent 0.18.0, upstream tag v0.18.0)
+Modified by e553y.
+
+Apache-2.0 Section 4(b) notice of changes:
+  The 4 existing files listed below were modified from upstream Omnigent 0.18.0
+  (upstream tag v0.18.0, Copyright Databricks, Inc., licensed under Apache-2.0)
+  by e553y, and 1 new file (omnigent/runner/state_reset.py) was added.
+  All modifications are distributed under the Apache License, Version 2.0.
+
+Summary:
+  Adds a managed context-reset controller for long-running coordinator sessions
+  that replaces conversation history with a run-state pack built from the run
+  folder instead of a model-written summary. Wires the controller, pending-timer
+  tracking, and process-liveness checks into the runner and marks reset items in
+  conversation storage. Keeps the runner's cli_trim_env call in runner/app.py
+  because its import shares a line with StateResetController and compaction_block
+  and the helper is defined in runner/state_reset.py.
+
+Target version: 0.18.0
+Files (5):
+# MANIFEST_FORMAT: FILE <relpath> <before_sha256|ABSENT> <after_sha256>
+# FILE omnigent/entities/conversation.py edcda85cc4ebf76ed14eea9ad99ea53ac8ddfbacfbbb073203d678687dbcc279 7ef426004cbc7113ab9a4f51db9a815221a2783005623e367f2aee36aa69c390
+# FILE omnigent/runner/app.py aa0fd78b52af07cb5f4ddb27e47a9ac6114b6d6e535b0534b84d419c5f841880 ac487d03e4d893d253caabe70b53c7d674fe72e93586202888d1a9038fb9352f
+# FILE omnigent/runner/state_reset.py ABSENT b6426e71379cb6a6b3489d6fae1a4c20bee8421da883802c0203a5035bfca0e0
+# FILE omnigent/runner/tool_dispatch.py bf6de820d724086fe4f6bf54ce70a4f9e26dcd0738c7c2eed238364e8eb9134f bbc2798990b1c548d8567bcd19f9b69da3404e8d9307b41ccb36c97b1fb2f7f2
+# FILE omnigent/runtime/harnesses/process_manager.py e4b46dfee441e634f280f0c97e53e03bc5938c684b6b86c0a9237f0b4b6fadde 572d2992ca692330cb1f4ef37c1129ee54e362030f071b163fdd412a618bf604
+
+--- a/omnigent/entities/conversation.py
++++ b/omnigent/entities/conversation.py
+@@ -525,6 +525,8 @@
+         Codex writes a UUID string to ``payload.window_id`` on its
+         ``type == "compacted"`` rollout JSONL record; older Codex rollouts
+         used integer counters there.
++    :param reset: The runner's state-reset record when this item is a
++        run-state pack (trigger, fill and thresholds of the reset), else ``None``.
+     """
+ 
+     summary: str
+@@ -533,6 +535,7 @@
+     token_count: int
+     compacted_messages: list[dict[str, Any]] | None = None
+     window_id: int | str | None = None
++    reset: dict[str, Any] | None = None
+ 
+     @field_validator("compacted_messages")
+     @classmethod
+--- a/omnigent/runner/app.py
++++ b/omnigent/runner/app.py
+@@ -209,6 +209,7 @@
+ from omnigent.spec.skill_sources import resolve_session_skills
+ from omnigent.spec.types import AgentSpec, LocalToolInfo, SkillSpec
+ from omnigent.util.json_types import JsonObject as _JsonObject
++from omnigent.runner.state_reset import StateResetController, cli_trim_env, compaction_block
+ 
+ _logger = logging.getLogger(__name__)
+ 
+@@ -1026,6 +1027,53 @@
+ 
+ # Per-session timer registry. Keyed by session_id → {timer_id → Task}.
+ _session_timers: dict[str, dict[str, asyncio.Task[None]]] = {}
++# What each timer was set with (runner-memory and server-saved), so a state
++# reset can list pending timers in the run-state pack instead of having the
++# coordinator re-arm them. Keyed by session_id → {timer_id → metadata}.
++_session_timer_meta: dict[str, dict[str, _JsonObject]] = {}
++
++
++def note_timer(session_id: str, timer_id: str, meta: _JsonObject) -> None:
++    """Record what a ``sys_timer_set`` timer was set with (for state-reset packs)."""
++    _session_timer_meta.setdefault(session_id, {})[timer_id] = dict(meta)
++
++
++def forget_timer(session_id: str, timer_id: str) -> None:
++    """Drop a timer's metadata after it was cancelled."""
++    meta = _session_timer_meta.get(session_id)
++    if meta is not None:
++        meta.pop(timer_id, None)
++
++
++def pending_timers(
++    session_id: str,
++    async_tasks: Mapping[str, tuple[asyncio.Task[object], asyncio.Event]] | None = None,
++    *,
++    now: float | None = None,
++) -> list[_JsonObject]:
++    """Pending timers and async waits of *session_id*, for a state-reset pack.
++
++    Runner-memory timers are listed while their task runs; server-saved timers
++    while their first firing is in the future or they repeat. Running
++    ``sys_call_async`` handles are listed as ``kind: "async"``.
++    """
++    moment = time.time() if now is None else now
++    out: list[_JsonObject] = []
++    live = _session_timers.get(session_id, {})
++    for timer_id, meta in list(_session_timer_meta.get(session_id, {}).items()):
++        if meta.get("durable") is True:
++            fire_at = meta.get("fire_at_epoch")
++            if not meta.get("repeat") and isinstance(fire_at, int | float) and fire_at < moment:
++                continue
++        else:
++            task = live.get(timer_id)
++            if task is None or task.done():
++                continue
++        out.append({"id": timer_id, "kind": "timer", **meta})
++    for handle_id, (task, _evt) in (async_tasks or {}).items():
++        if not task.done():
++            out.append({"id": handle_id, "kind": "async"})
++    return out
+ 
+ 
+ def _has_live_async_tasks(
+@@ -3422,6 +3470,8 @@
+             evt.set()
+         for _tmr in _session_timers.pop(session_id, {}).values():
+             _tmr.cancel()
++        _session_timer_meta.pop(session_id, None)
++        _state_reset.forget(session_id)
+         _version_cache.pop(session_id, None)
+         stale_resp_ids = [rid for rid, cid in _resp_to_conv.items() if cid == session_id]
+         for rid in stale_resp_ids:
+@@ -3751,6 +3801,33 @@
+     _handle_harness_compaction = _session_history.handle_harness_compaction
+     _load_history_as_input = _session_history.load_history_as_input
+     _seed_last_server_item_id = _session_history.seed_last_server_item_id
++
++    async def _state_reset_release(conv: str) -> None:
++        if process_manager is not None:
++            await process_manager.release(conv)
++
++    # Managed state resets for agents whose spec carries ``params.compaction``
++    # (swarm coordinators; T043 design v2.2). Inert for every other session.
++    _state_reset = StateResetController(
++        server_client=server_client,
++        histories=_session_histories,
++        has_process=lambda conv: (
++            process_manager is not None and process_manager.has_session(conv)
++        ),
++        release=_state_reset_release,
++        client_token=lambda conv: (
++            process_manager.registered_client(conv)
++            if process_manager is not None and process_manager.has_live_session(conv)
++            else None
++        ),
++        publish_event=lambda conv, event: _publish_event(conv, event),
++        timers_provider=lambda conv: pending_timers(conv, _session_async_tasks.get(conv)),
++        spec_provider=lambda conv: (
++            None
++            if is_native_harness(_session_harness_name(conv))
++            else _unwrap_resolved_spec(_session_spec_cache.get(conv))
++        ),
++    )
+ 
+     _sign_in_watch = build_sign_in_watch(
+         _background_tasks=_background_tasks,
+@@ -3832,6 +3909,13 @@
+         _suppress_status = _desync_terminalized.get(conv_id) == _turn_bind_epoch.get(conv_id, 0)
+         if _suppress_status:
+             _desync_terminalized.pop(conv_id, None)
++        # Registers the state-reset barrier before any continuation can start
++        # the next turn; failed and interrupted turns never reset.
++        _state_reset.turn_ended(
++            conv_id,
++            ok=error is None and not was_interrupted,
++            has_buffered=has_buffered,
++        )
+         if was_interrupted:
+             _interrupted_sessions.discard(conv_id)
+             _append_cancellation_items(conv_id)
+@@ -4950,6 +5034,11 @@
+             _session_histories[conv] = (
+                 [] if is_native_harness(harness_name) else await _load_history_as_input(conv)
+             )
++        if not is_native_harness(harness_name) and compaction_block(cached_spec) is not None:
++            # Loss / cold decision with the incoming item already stored; may
++            # replace the history with [pack, ack, incoming] and release the
++            # harness process so this turn starts a fresh client.
++            await _state_reset.on_turn_start(conv, msg_body, cached_spec)
+         _raw_per_request_instructions = cast(str | None, msg_body.get("instructions"))
+         if cached_spec is not None:
+             spawn_env = _build_spawn_env_from_spec(
+@@ -5783,6 +5872,9 @@
+                                         _text_acc.append(delta)
+                                 elif _evt_type == "response.completed":
+                                     _stream_failed_error = None
++                                    _completed_resp = event.get("response") or {}
++                                    if _completed_resp.get("status") == "completed":
++                                        _state_reset.note_usage(conv_id, _completed_resp.get("usage"))
+                                     if _text_acc:
+                                         _session_histories.setdefault(conv_id, []).append(
+                                             {
+@@ -8141,6 +8233,10 @@
+             env.get(_HARNESS_MODEL_ENV_KEY.get(harness, f"{prefix}_MODEL")),
+             extra={"session_id": session_id},
+         )
++    if env is not None and harness == "claude-sdk":
++        # Coordinator start-context trim (spec ``params.compaction.cli_trim``);
++        # applied here so the session-init prewarm and every respawn get it.
++        env.update(cli_trim_env(compaction_block(spec)))
+     return env
+ 
+ 
+--- /dev/null
++++ b/omnigent/runner/state_reset.py
+@@ -0,0 +1,1447 @@
++"""Managed state resets for swarm coordinators (T043 compaction design v2.2, section 6).
++
++A coordinator whose agent spec carries ``params.compaction`` gets its context
++rebuilt from a *run-state pack* instead of growing without bound. The pack is
++built by an external command (``swarmctl state-pack``), stored as an ordinary
++``compaction`` item whose ``compacted_messages`` are the pack as a user
++message plus a short assistant acknowledgement, and the conversation's
++harness process is released so the next turn starts a fresh client that
++replays exactly that history.
++
++Thresholds and loss handling are resolved by one external resolver
++(``swarmctl compaction effective``); this module never re-derives precedence
++or bounds. Every turn, reset, replay and shadow pack is appended to
++``RUN_DIR/telemetry/context.jsonl``.
++
++Sessions without ``params.compaction`` in their spec are untouched: every
++entry point returns immediately.
++
++Decision points:
++
++* **End of a successful turn** — hard threshold, soft threshold (only when
++  ``checkpoint --check`` passes), soft notice, shadow pack, turn record.
++  Failed, cancelled or interrupted turns never reset.
++* **Start of a turn** (the incoming item is already stored) — a lost client
++  (no harness process, or a replay the executor reported on the previous turn
++  while packs exist) or a cold wake. After a session's first pack every
++  rebuild is a pack. A turn-start reset stores three messages: pack,
++  acknowledgement and the incoming item.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import copy
++import dataclasses
++import datetime as _dt
++import hashlib
++import json
++import logging
++import os
++import re
++import shutil
++import tempfile
++import time
++from collections.abc import Awaitable, Callable, Mapping, Sequence
++from pathlib import Path
++from typing import Any, cast
++
++import httpx
++
++_logger = logging.getLogger("omnigent.runner.state_reset")
++
++SPEC_PARAM_KEY = "compaction"
++KILL_SWITCH_ENV = "SWARM_COMPACTION_MODE"
++SWARMCTL_ENV = "SWARM_SWARMCTL"
++ACK_TEXT = "State pack loaded. I will follow its resume checklist before any other action."
++PACK_MARKER = "<swarm_state_pack"
++SOFT_NOTICE = (
++    "[System: context is at {k}k tokens. When no worker is in flight: fold reports, "
++    'run "swarmctl checkpoint --run {run_dir}", and end your turn. Your context will '
++    "then be rebuilt from the run directory.]"
++)
++SUMMARY_MODEL = "state-pack/v2"
++
++DEFAULT_PACK_COMMAND: tuple[str, ...] = (
++    "swarmctl",
++    "state-pack",
++    "--session",
++    "{session_id}",
++    "--voice",
++    "{voice_file}",
++)
++DEFAULT_SETTINGS_COMMAND: tuple[str, ...] = (
++    "swarmctl",
++    "compaction",
++    "effective",
++    "--session",
++    "{session_id}",
++    "--model",
++    "{model}",
++    "--spec-json",
++    "{spec_json}",
++)
++# Built-in fallback when the resolver fails and no answer was ever received.
++BUILTIN_SETTINGS: dict[str, Any] = {
++    "mode": "state_pack",
++    "soft_tokens": 150_000,
++    "hard_tokens": 250_000,
++    "cold_after_seconds": 3300,
++    "cold_min_tokens": 120_000,
++    "loss_mode": "alternate",
++    "loss_min_tokens": 0,
++    "min_turns_between_resets": 5,
++    "shadow_pack_from_tokens": 0,
++}
++SETTINGS_TIMEOUT_S = 5.0
++BUILDER_TIMEOUT_S = 20.0
++CHECK_TIMEOUT_S = 10.0
++BYTES_PER_TOKEN = 2.4
++# Context of a fresh client before the pack (system prompt, tools, skills).
++START_CONTEXT_ESTIMATE = 30_000
++POST_RESET_TURNS = 3
++ASSISTANT_PERSIST_WAIT_S = 5.0
++_FILL_BANDS: tuple[tuple[int, str], ...] = (
++    (100_000, "lt100k"),
++    (150_000, "100-150k"),
++    (250_000, "150-250k"),
++    (400_000, "250-400k"),
++)
++_READ_TOOLS = frozenset({"sys_os_read", "sys_os_shell", "Read", "Bash", "Grep", "Glob"})
++_SKILL_TOOLS = frozenset({"Skill", "load_skill", "read_skill_file"})
++_IN_FLIGHT_RE = re.compile(r"^(?:#{2,}\s*|- )\[~\]", re.MULTILINE)
++_LEDGER_SKIP_PREFIXES = (
++    "[System:",
++    "Your runner was interrupted",
++    PACK_MARKER,
++    "[Automatically generated summary",
++)
++# External watcher lines such as ``[coach-watch] waiting: ...`` (swarm item 074):
++# machine hints posted to /v1/sessions/<id>/events, never human-typed.
++_LEDGER_SKIP_RE = re.compile(r"\[[A-Za-z0-9_.]+(?:-[A-Za-z0-9_.]+)*-watch\]")
++
++_JsonObject = dict[str, Any]
++
++
++def _now_iso(ts: float | None = None) -> str:
++    moment = _dt.datetime.fromtimestamp(ts if ts is not None else time.time(), tz=_dt.UTC)
++    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
++
++
++def _parse_ts(value: object) -> float | None:
++    """Epoch seconds from an epoch number or an ISO-8601 string."""
++    if isinstance(value, bool):
++        return None
++    if isinstance(value, int | float):
++        return float(value)
++    if isinstance(value, str) and value:
++        try:
++            return _dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
++        except ValueError:
++            return None
++    return None
++
++
++def fill_band(fill: int) -> str:
++    """Name of the design's fill band (section 6.8) for *fill* tokens."""
++    for upper, name in _FILL_BANDS:
++        if fill < upper:
++            return name
++    return "gt400k"
++
++
++def message_text(item: Mapping[str, Any]) -> str:
++    """Concatenated text of a message item's content blocks."""
++    content = item.get("content")
++    if isinstance(content, str):
++        return content
++    parts: list[str] = []
++    if isinstance(content, list):
++        for block in content:
++            if isinstance(block, dict):
++                text = block.get("text")
++                if isinstance(text, str):
++                    parts.append(text)
++            elif isinstance(block, str):
++                parts.append(block)
++    return "\n".join(parts)
++
++
++def is_human_typed(text: str) -> bool:
++    """Ledger filter of design section 4.1, applied to one user message's text."""
++    if "</skill>" in text:
++        text = text.split("</skill>", 1)[1]
++    text = text.replace("<user_request>", "").replace("</user_request>", "").strip()
++    if not text or text == "/compact":
++        return False
++    return not (text.startswith(_LEDGER_SKIP_PREFIXES) or _LEDGER_SKIP_RE.match(text))
++
++
++def compaction_block(spec: object) -> _JsonObject | None:
++    """The spec's ``params.compaction`` block, or ``None`` when absent or malformed."""
++    params = getattr(spec, "params", None)
++    if not isinstance(params, Mapping):
++        return None
++    block = params.get(SPEC_PARAM_KEY)
++    return dict(block) if isinstance(block, Mapping) else None
++
++
++def cli_trim_env(block: Mapping[str, Any] | None) -> dict[str, str]:
++    """Harness env for the coordinator's start-context trim (design section 6.9).
++
++    Opt-in through ``params.compaction.cli_trim``: ``true`` enables all three
++    switches, or a mapping enables them one by one
++    (``strict_mcp_config``, ``setting_sources``, ``disable_auto_memory``).
++    """
++    if not block:
++        return {}
++    trim = block.get("cli_trim")
++    if trim is True:
++        trim = {"strict_mcp_config": True, "setting_sources": ["user"], "disable_auto_memory": True}
++    if not isinstance(trim, Mapping):
++        return {}
++    env: dict[str, str] = {}
++    if trim.get("strict_mcp_config") is True:
++        env["OMNIGENT_CLAUDE_SDK_STRICT_MCP_CONFIG"] = "1"
++    sources = trim.get("setting_sources")
++    if isinstance(sources, list) and all(isinstance(s, str) for s in sources):
++        env["OMNIGENT_CLAUDE_SDK_SETTING_SOURCES"] = ",".join(sources)
++    if trim.get("disable_auto_memory") is True:
++        env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
++    return env
++
++
++def resolve_executable(argv0: str) -> str:
++    """Absolute path for *argv0*; ``swarmctl`` also falls back to the shared bin dir."""
++    if os.path.isabs(argv0):
++        return argv0
++    if argv0 == "swarmctl":
++        override = os.environ.get(SWARMCTL_ENV)
++        if override:
++            return override
++    found = shutil.which(argv0)
++    if found:
++        return found
++    if argv0 == "swarmctl":
++        shared = os.environ.get("SWARM_SHARED_ROOT") or str(
++            Path.home() / "agent-skills" / "_shared"
++        )
++        candidate = Path(shared) / "bin" / "swarmctl"
++        if candidate.exists():
++            return str(candidate)
++    return argv0
++
++
++def render_command(template: Sequence[object], values: Mapping[str, str]) -> list[str]:
++    """Substitute ``{name}`` placeholders in every argument of *template*."""
++    argv: list[str] = []
++    for raw in template:
++        arg = str(raw)
++        for key, value in values.items():
++            arg = arg.replace("{" + key + "}", value)
++        argv.append(arg)
++    if argv:
++        argv[0] = resolve_executable(argv[0])
++    return argv
++
++
++@dataclasses.dataclass
++class CommandResult:
++    """Outcome of one external command."""
++
++    returncode: int | None
++    stdout: str
++    stderr: str
++    elapsed_ms: int
++    timed_out: bool = False
++
++
++async def run_command(argv: Sequence[str], timeout: float) -> CommandResult:
++    """Run *argv* without a shell; never raises (a failure is ``returncode=None``)."""
++    started = time.monotonic()
++    try:
++        proc = await asyncio.create_subprocess_exec(
++            *argv,
++            stdin=asyncio.subprocess.DEVNULL,
++            stdout=asyncio.subprocess.PIPE,
++            stderr=asyncio.subprocess.PIPE,
++        )
++    except (OSError, ValueError) as exc:
++        return CommandResult(None, "", str(exc), int((time.monotonic() - started) * 1000))
++    try:
++        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
++    except TimeoutError:
++        with contextlib.suppress(ProcessLookupError):
++            proc.kill()
++        with contextlib.suppress(Exception):
++            await proc.wait()
++        return CommandResult(
++            None, "", "timeout", int((time.monotonic() - started) * 1000), timed_out=True
++        )
++    return CommandResult(
++        proc.returncode,
++        out.decode("utf-8", "replace"),
++        err.decode("utf-8", "replace"),
++        int((time.monotonic() - started) * 1000),
++    )
++
++
++@dataclasses.dataclass
++class ConvState:
++    """Per-conversation state, rebuilt from the log when the runner has none."""
++
++    hydrated: bool = False
++    run_dir: str | None = None
++    last_fill: int | None = None
++    last_llm_ts: float | None = None
++    last_model: str | None = None
++    turns_since_reset: int = 0
++    resets_so_far: int = 0
++    packs_so_far: int = 0
++    last_rebuild: str | None = None
++    turn: int = 0
++    force_pack_next: bool = False
++    soft_notice_pending: bool = False
++    last_settings: _JsonObject | None = None
++    post_reset_left: int = 0
++    pending_replay: _JsonObject | None = None
++    start_decision: str | None = None
++    turn_start_ts: float | None = None
++    turn_history_start: int = 0
++    shadow_bands: set[str] = dataclasses.field(default_factory=set)
++    block: _JsonObject | None = None
++    # Identity of the harness registration that served the last turn; a
++    # different or missing one at the next turn start means a lost client.
++    client_token: object | None = None
++
++
++@dataclasses.dataclass(frozen=True)
++class Decision:
++    """A reset decision: ``trigger`` set means reset; ``decision`` is the log label."""
++
++    decision: str
++    trigger: str | None = None
++
++
++def decide_turn_end(
++    state: ConvState,
++    settings: Mapping[str, Any],
++    fill: int,
++    checkpoint_ok: Callable[[], Awaitable[bool]] | None,
++) -> Awaitable[Decision]:
++    """End-of-turn rules 1-3 of design section 6.4 (rule 0 is the caller's settings)."""
++
++    async def _decide() -> Decision:
++        if settings.get("mode") == "native":
++            return Decision("none")
++        hard = _int(settings.get("hard_tokens"))
++        soft = _int(settings.get("soft_tokens"))
++        min_turns = _int(settings.get("min_turns_between_resets")) or 1
++        if hard is not None and fill >= hard:
++            return Decision("hard", "hard")
++        if soft is None or fill < soft:
++            return Decision("none")
++        if state.resets_so_far and state.turns_since_reset < min_turns:
++            return Decision("skip_min_turns")
++        if checkpoint_ok is not None and await checkpoint_ok():
++            return Decision("soft", "soft")
++        return Decision("soft_wait")
++
++    return _decide()
++
++
++def decide_turn_start(
++    state: ConvState,
++    settings: Mapping[str, Any],
++    *,
++    client_gone: bool,
++    idle_s: float | None,
++    session_id: str,
++) -> Decision:
++    """Start-of-turn rules of design section 6.4 (loss and cold)."""
++    cold_after = _int(settings.get("cold_after_seconds"))
++    cold = cold_after is not None and idle_s is not None and idle_s >= cold_after
++    if not client_gone and not cold:
++        return Decision("none")
++    if settings.get("mode") == "native":
++        return Decision("loss_replay" if client_gone else "none")
++    if state.packs_so_far >= 1:
++        return Decision("loss_pack" if client_gone else "cold", "loss" if client_gone else "cold")
++    last_fill = state.last_fill or 0
++    cold_min = _int(settings.get("cold_min_tokens"))
++    if cold and cold_min is not None and last_fill >= cold_min:
++        return Decision("cold", "cold")
++    if client_gone:
++        loss_min = _int(settings.get("loss_min_tokens")) or 0
++        if state.last_fill is not None and last_fill >= loss_min:
++            if session_loss_action(settings, session_id) == "pack":
++                return Decision("loss_pack", "loss")
++        return Decision("loss_replay")
++    return Decision("none")
++
++
++def session_loss_action(settings: Mapping[str, Any], session_id: str) -> str:
++    """``pack`` or ``replay`` for a lost client before the session's first pack.
++
++    Taken from the resolver (``loss_action`` / ``session_loss_mode``) so the
++    runner and swarmctl agree on the parity convention; recomputed only when
++    an older resolver omits it (last hex digit even -> pack).
++    """
++    for key in ("loss_action", "session_loss_mode"):
++        value = settings.get(key)
++        if value in ("pack", "replay"):
++            return cast(str, value)
++    mode = settings.get("loss_mode")
++    if mode in ("pack", "replay"):
++        return cast(str, mode)
++    tail = session_id[-1:].lower()
++    if tail and tail in "0123456789abcdef":
++        return "pack" if int(tail, 16) % 2 == 0 else "replay"
++    return "replay"
++
++
++def _int(value: object) -> int | None:
++    if isinstance(value, bool):
++        return None
++    if isinstance(value, int):
++        return value
++    if isinstance(value, float):
++        return int(value)
++    return None
++
++
++def _is_bare_pack(prior: Sequence[Mapping[str, Any]]) -> bool:
++    """Whether *prior* is exactly a stored pack and its acknowledgement."""
++    return (
++        len(prior) == 2
++        and prior[0].get("role") == "user"
++        and message_text(prior[0]).startswith(PACK_MARKER)
++        and prior[1].get("role") == "assistant"
++        and message_text(prior[1]) == ACK_TEXT
++    )
++
++
++def build_compaction_messages(
++    pack: str, incoming: Mapping[str, Any] | None
++) -> list[_JsonObject]:
++    """``[pack (user), acknowledgement (assistant)]`` plus the incoming item, if any."""
++    messages: list[_JsonObject] = [
++        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": pack}]},
++        {
++            "type": "message",
++            "role": "assistant",
++            "content": [{"type": "output_text", "text": ACK_TEXT}],
++        },
++    ]
++    if incoming is not None:
++        third = copy.deepcopy(dict(incoming))
++        third.pop("id", None)
++        content = third.get("content")
++        if isinstance(content, list):
++            # Framework notice blocks are rejected inside stored compaction items.
++            third["content"] = [
++                b
++                for b in content
++                if not (isinstance(b, dict) and b.get("type") == "framework_notice")
++            ]
++        messages.append(third)
++    return messages
++
++
++def turn_tool_stats(items: Sequence[Mapping[str, Any]]) -> _JsonObject:
++    """Tool counts, denials, reads, skill loads and first action of one turn's items."""
++    tools: dict[str, int] = {}
++    denials = 0
++    reads = 0
++    skills: list[str] = []
++    first_action: str | None = None
++    for item in items:
++        itype = item.get("type")
++        if itype == "function_call":
++            name = str(item.get("name") or "")
++            tools[name] = tools.get(name, 0) + 1
++            if first_action is None:
++                first_action = name
++            if name in _READ_TOOLS:
++                reads += 1
++            if name in _SKILL_TOOLS:
++                skills.append(str(item.get("arguments") or ""))
++        elif itype == "function_call_output":
++            output = item.get("output")
++            if isinstance(output, str) and output.lstrip().startswith(
++                '{"error": "Denied by policy'
++            ):
++                denials += 1
++    joined = " ".join(skills)
++    skills_loaded = "swarm-protocol" in joined and "long-task-swarm" in joined
++    return {
++        "tools": tools,
++        "denials": denials,
++        "reads": reads,
++        "skills_loaded": skills_loaded,
++        "first_action": first_action,
++    }
++
++
++class TelemetryLog:
++    """Append-only ``RUN_DIR/telemetry/context.jsonl`` writer and reader."""
++
++    def __init__(self, run_dir: str) -> None:
++        self.path = Path(run_dir) / "telemetry" / "context.jsonl"
++
++    def append(self, record: Mapping[str, Any]) -> bool:
++        """Append one record under ``flock``; a write failure is logged, never raised."""
++        try:
++            self.path.parent.mkdir(parents=True, exist_ok=True)
++            line = json.dumps(record, sort_keys=False, default=str) + "\n"
++            with self.path.open("a", encoding="utf-8") as handle:
++                try:
++                    import fcntl
++
++                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
++                except (ImportError, OSError):
++                    pass
++                handle.write(line)
++            return True
++        except OSError:
++            _logger.warning("telemetry append failed: %s", self.path, exc_info=True)
++            return False
++
++    def records(self, session_id: str, max_bytes: int = 4_000_000) -> list[_JsonObject]:
++        """This session's records, oldest first (the newest ``max_bytes`` of the file)."""
++        try:
++            size = self.path.stat().st_size
++            with self.path.open("rb") as handle:
++                if size > max_bytes:
++                    handle.seek(size - max_bytes)
++                    handle.readline()
++                raw = handle.read().decode("utf-8", "replace")
++        except OSError:
++            return []
++        out: list[_JsonObject] = []
++        for line in raw.splitlines():
++            try:
++                rec = json.loads(line)
++            except json.JSONDecodeError:
++                continue
++            if isinstance(rec, dict) and rec.get("session") == session_id:
++                out.append(rec)
++        return out
++
++
++def hydrate_from_records(state: ConvState, records: Sequence[Mapping[str, Any]]) -> None:
++    """Replay this session's log records into *state* (runner restart recovery)."""
++    for rec in records:
++        kind = rec.get("k")
++        if kind == "turn":
++            fill = _int(rec.get("fill"))
++            if fill is not None:
++                state.last_fill = fill
++            ts = _parse_ts(rec.get("ts_end"))
++            if ts is not None:
++                state.last_llm_ts = ts
++            if isinstance(rec.get("model"), str):
++                state.last_model = rec["model"]
++            tsr = _int(rec.get("turns_since_reset"))
++            if tsr is not None:
++                state.turns_since_reset = tsr
++            turn = _int(rec.get("turn"))
++            if turn is not None:
++                state.turn = max(state.turn, turn)
++        elif kind == "reset":
++            state.resets_so_far += 1
++            state.packs_so_far += 1
++            state.turns_since_reset = 0
++            state.last_rebuild = "pack"
++            est = _int(rec.get("fill_estimate"))
++            if est is not None:
++                state.last_fill = est
++            ts = _parse_ts(rec.get("ts"))
++            if ts is not None:
++                state.last_llm_ts = ts
++        elif kind == "replay":
++            state.last_rebuild = "replay"
++
++
++TimersProvider = Callable[[str], list[_JsonObject]]
++
++
++class StateResetController:
++    """Runner-side state-reset logic; one instance per runner app.
++
++    :param server_client: Client for the Omnigent server API.
++    :param histories: The runner's ``_session_histories`` map (mutated in place).
++    :param has_process: Whether a harness process is registered for a session.
++    :param client_token: The session's current harness registration (any object
++        whose identity changes when the process is replaced), or ``None``.
++    :param release: Ends a session's harness process (``process_manager.release``).
++    :param publish_event: Publishes an SSE event to a session's stream.
++    :param timers_provider: Pending timers and async waits of a session.
++    :param spec_provider: The session's resolved agent spec (or ``None``).
++    """
++
++    def __init__(
++        self,
++        *,
++        server_client: httpx.AsyncClient,
++        histories: dict[str, list[_JsonObject]],
++        has_process: Callable[[str], bool],
++        release: Callable[[str], Awaitable[None]],
++        publish_event: Callable[[str, _JsonObject], None],
++        timers_provider: TimersProvider,
++        spec_provider: Callable[[str], object],
++        client_token: Callable[[str], object | None] | None = None,
++        clock: Callable[[], float] = time.time,
++        command_runner: Callable[[Sequence[str], float], Awaitable[CommandResult]] = run_command,
++    ) -> None:
++        self._server = server_client
++        self._histories = histories
++        self._has_process = has_process
++        self._release = release
++        self._publish = publish_event
++        self._timers = timers_provider
++        self._spec = spec_provider
++        self._client_token = client_token or (lambda conv: True if has_process(conv) else None)
++        self._clock = clock
++        self._run = command_runner
++        self._states: dict[str, ConvState] = {}
++        self._pending_end: dict[str, asyncio.Event] = {}
++        self._turn_usage: dict[str, _JsonObject] = {}
++        self._tasks: set[asyncio.Task[None]] = set()
++
++    # ----- small accessors -------------------------------------------------
++
++    def block_for(self, session_id: str) -> _JsonObject | None:
++        """``params.compaction`` of the session's spec when managed resets apply."""
++        # The kill switch (SWARM_COMPACTION_MODE=native) is applied to the resolved
++        # settings, so turn logging stays on while managed resets stop.
++        block = compaction_block(self._spec(session_id))
++        if block is None:
++            state = self._states.get(session_id)
++            block = state.block if state is not None else None
++        return block
++
++    def state(self, session_id: str) -> ConvState:
++        return self._states.setdefault(session_id, ConvState())
++
++    def forget(self, session_id: str) -> None:
++        """Drop all state for a deleted session."""
++        self._states.pop(session_id, None)
++        self._turn_usage.pop(session_id, None)
++        event = self._pending_end.pop(session_id, None)
++        if event is not None:
++            event.set()
++
++    def note_usage(self, session_id: str, usage: object) -> None:
++        """Remember the usage of the turn's ``response.completed`` event."""
++        if isinstance(usage, Mapping):
++            self._turn_usage[session_id] = dict(usage)
++
++    # ----- settings ---------------------------------------------------------
++
++    async def resolve_settings(
++        self, session_id: str, block: Mapping[str, Any], model: str | None
++    ) -> _JsonObject | None:
++        """Effective settings from the resolver; ``None`` when the session is not bound.
++
++        A failed or timed-out resolver falls back to the last good answer for
++        the session, then to the built-in defaults (only for a session that
++        was bound before), and never fails the turn.
++        """
++        state = self.state(session_id)
++        template = block.get("settings_command") or DEFAULT_SETTINGS_COMMAND
++        spec_json = json.dumps({k: v for k, v in block.items()}, default=str)
++        argv = render_command(
++            cast(Sequence[object], template),
++            {"session_id": session_id, "model": model or "", "spec_json": spec_json},
++        )
++        result = await self._run(argv, SETTINGS_TIMEOUT_S)
++        parsed: _JsonObject | None = None
++        if result.returncode is not None:
++            try:
++                candidate = json.loads(result.stdout)
++                if isinstance(candidate, dict):
++                    parsed = candidate
++            except json.JSONDecodeError:
++                parsed = None
++        if parsed is None:
++            _logger.warning(
++                "state reset: settings resolver failed for %s (rc=%s, %s); using %s",
++                session_id,
++                result.returncode,
++                result.stderr.strip()[:200],
++                "last good" if state.last_settings else "built-in defaults",
++                extra={"session_id": session_id},
++            )
++            if state.last_settings is not None:
++                return dict(state.last_settings, resolver_failed=True)
++            return None
++        if parsed.get("bound") is False or not parsed.get("run_dir"):
++            _logger.info(
++                "state reset: resolver says session %s is not bound (rc=%s, warnings=%s)",
++                session_id,
++                result.returncode,
++                parsed.get("warnings"),
++                extra={"session_id": session_id},
++            )
++            return None
++        if os.environ.get(KILL_SWITCH_ENV, "").strip() == "native":
++            parsed["mode"] = "native"
++        state.last_settings = parsed
++        state.run_dir = cast(str, parsed["run_dir"])
++        packs = _int(parsed.get("packs_so_far"))
++        if packs is not None and packs > state.packs_so_far:
++            state.packs_so_far = packs
++        return parsed
++
++    # ----- hydration ----------------------------------------------------------
++
++    async def _hydrate(
++        self, session_id: str, block: Mapping[str, Any], incoming_id: str | None = None
++    ) -> ConvState:
++        state = self.state(session_id)
++        if state.hydrated:
++            return state
++        settings = await self.resolve_settings(session_id, block, state.last_model)
++        _logger.info(
++            "state reset: session %s %s (run_dir=%s)",
++            session_id,
++            "managed" if settings is not None else "not bound; behaves as today",
++            state.run_dir,
++            extra={"session_id": session_id},
++        )
++        if settings is None or not state.run_dir:
++            # Retried on the next turn, so a ``run bind`` made later takes effect.
++            return state
++        state.hydrated = True
++        hydrate_from_records(state, TelemetryLog(state.run_dir).records(session_id))
++        # Turn numbers are the 1-based count of the session's user items (the
++        # numbering ``swarmctl compaction report`` uses); the caller counts the
++        # incoming item.
++        counted = await self._count_user_items(session_id, exclude=incoming_id)
++        if counted:
++            state.turn = counted
++        return state
++
++    async def _count_user_items(self, session_id: str, exclude: str | None = None) -> int:
++        items = await self._server_items(session_id)
++        return sum(
++            1
++            for it in items
++            if it.get("type") == "message" and it.get("role") == "user" and it.get("id") != exclude
++        )
++
++    async def _server_items(self, session_id: str) -> list[_JsonObject]:
++        out: list[_JsonObject] = []
++        after: str | None = None
++        for _ in range(1000):
++            params = {"limit": "100", "order": "asc"}
++            if after:
++                params["after"] = after
++            try:
++                resp = await self._server.get(
++                    f"/v1/sessions/{session_id}/items", params=params, timeout=10.0
++                )
++                if resp.status_code != 200:
++                    break
++                page = resp.json()
++            except (httpx.HTTPError, ValueError):
++                _logger.warning("state reset: item paging failed for %s", session_id)
++                break
++            data = page.get("data") or []
++            out.extend(d for d in data if isinstance(d, dict))
++            if not data or not page.get("has_more"):
++                break
++            after = data[-1].get("id")
++        return out
++
++    async def _newest_item(self, session_id: str) -> _JsonObject | None:
++        try:
++            resp = await self._server.get(
++                f"/v1/sessions/{session_id}/items",
++                params={"limit": "1", "order": "desc"},
++                timeout=10.0,
++            )
++            if resp.status_code == 200:
++                data = resp.json().get("data") or []
++                return data[0] if data else None
++        except (httpx.HTTPError, ValueError):
++            pass
++        return None
++
++    # ----- turn start -----------------------------------------------------------
++
++    async def on_turn_start(
++        self, session_id: str, msg_body: Mapping[str, Any], spec: object = None
++    ) -> None:
++        """Start-of-turn loss and cold handling; mutates the session's history.
++
++        :param spec: The turn's resolved agent spec; its ``params.compaction``
++            is remembered for the session's turn-end hook.
++        """
++        pending = self._pending_end.get(session_id)
++        if pending is not None:
++            with contextlib.suppress(TimeoutError):
++                await asyncio.wait_for(pending.wait(), timeout=BUILDER_TIMEOUT_S * 3)
++        block = compaction_block(spec) if spec is not None else None
++        if block is not None:
++            self.state(session_id).block = block
++        block = block or self.block_for(session_id)
++        if block is None:
++            return
++        try:
++            await self._on_turn_start(session_id, block, msg_body)
++        except Exception:  # noqa: BLE001 - a reset problem must never fail a turn
++            _logger.warning(
++                "state reset: turn-start handling failed for %s",
++                session_id,
++                exc_info=True,
++                extra={"session_id": session_id},
++            )
++
++    async def _on_turn_start(
++        self, session_id: str, block: Mapping[str, Any], msg_body: Mapping[str, Any]
++    ) -> None:
++        incoming_id = msg_body.get("persisted_item_id")
++        state = await self._hydrate(
++            session_id, block, incoming_id if isinstance(incoming_id, str) else None
++        )
++        history = self._histories.get(session_id) or []
++        incoming: _JsonObject | None = None
++        if history and history[-1].get("type") == "message" and history[-1].get("role") == "user":
++            incoming = history[-1]
++        if isinstance(incoming_id, str) and incoming_id:
++            state.turn += 1
++        now = self._clock()
++        state.turn_start_ts = now
++        state.start_decision = None
++        prior = history[:-1] if incoming is not None else history
++        if _is_bare_pack(prior):
++            # Nothing since the last pack (the release after a turn-end reset, or
++            # a runner restart right after one): the fresh client's replay of
++            # [pack, ack, incoming] is the planned rebuild, not a loss.
++            state.start_decision = "pack_resume"
++            state.turn_history_start = len(history)
++            return
++        if not any(it.get("role") == "assistant" for it in prior):
++            # First turn of the session: nothing to lose or rebuild.
++            state.turn_history_start = len(history)
++            return
++        idle_s = now - state.last_llm_ts if state.last_llm_ts is not None else None
++        token = self._client_token(session_id)
++        client_gone = (
++            token is None
++            or state.client_token is None  # runner restart: no turn ran in this process
++            or token is not state.client_token  # reaped, version bump or model switch
++            or state.force_pack_next
++        )
++        cold_after = _int((state.last_settings or BUILTIN_SETTINGS).get("cold_after_seconds"))
++        maybe_cold = cold_after is not None and idle_s is not None and idle_s >= cold_after
++        if not client_gone and not maybe_cold and not state.soft_notice_pending:
++            state.turn_history_start = len(history)
++            return
++        settings = await self.resolve_settings(session_id, block, state.last_model)
++        if settings is None or not state.run_dir:
++            state.turn_history_start = len(history)
++            return
++        decision = decide_turn_start(
++            state, settings, client_gone=client_gone, idle_s=idle_s, session_id=session_id
++        )
++        state.start_decision = decision.decision
++        if decision.trigger is not None:
++            done = await self.reset(
++                session_id,
++                block,
++                settings,
++                trigger=decision.trigger,
++                fill_before=state.last_fill,
++                incoming=incoming,
++                incoming_id=incoming_id if isinstance(incoming_id, str) else None,
++                idle_s=idle_s,
++            )
++            if done:
++                state.force_pack_next = False
++                state.soft_notice_pending = False
++                state.turn_history_start = len(self._histories.get(session_id) or [])
++                return
++        elif decision.decision == "loss_replay":
++            self._log_replay(session_id, state, settings, idle_s, reported_by="runner")
++        # Soft notice for this incoming message, re-checked against current settings.
++        if state.soft_notice_pending:
++            state.soft_notice_pending = False
++            soft = _int(settings.get("soft_tokens"))
++            if (
++                incoming is not None
++                and soft is not None
++                and state.last_fill is not None
++                and state.last_fill >= soft
++                and settings.get("mode") != "native"
++            ):
++                notice = SOFT_NOTICE.format(k=state.last_fill // 1000, run_dir=state.run_dir)
++                patched = copy.deepcopy(incoming)
++                content = patched.get("content")
++                if isinstance(content, list):
++                    content.append({"type": "input_text", "text": notice})
++                    history[-1] = patched
++        state.turn_history_start = len(self._histories.get(session_id) or [])
++
++    def _log_replay(
++        self,
++        session_id: str,
++        state: ConvState,
++        settings: Mapping[str, Any],
++        idle_s: float | None,
++        *,
++        reported_by: str,
++    ) -> None:
++        record = {
++            "k": "replay",
++            "ts": _now_iso(self._clock()),
++            "session": session_id,
++            "turn": state.turn,
++            "trigger": "loss",
++            "fill_before": state.last_fill,
++            "model": state.last_model,
++            "loss_mode": settings.get("loss_mode"),
++            "loss_action": session_loss_action(settings, session_id),
++            "config_sha": settings.get("config_sha"),
++            "packs_so_far": state.packs_so_far,
++            "seconds_since_last_llm": None if idle_s is None else int(idle_s),
++            "reported_by": reported_by,
++        }
++        state.last_rebuild = "replay"
++        state.pending_replay = record
++        if state.run_dir:
++            TelemetryLog(state.run_dir).append(record)
++
++    # ----- turn end ------------------------------------------------------------
++
++    def turn_ended(self, session_id: str, *, ok: bool, has_buffered: bool) -> None:
++        """Synchronous hook from ``_on_proxy_stream_end``; schedules the turn-end work.
++
++        A barrier is registered before this returns, so the next turn start
++        waits for the reset decision of this one. Never raises: it runs on
++        every session's turn-end path.
++        """
++        try:
++            self._turn_ended(session_id, ok=ok, has_buffered=has_buffered)
++        except Exception:  # noqa: BLE001 - must not break the runner's turn end
++            _logger.warning(
++                "state reset: turn-end hook failed for %s",
++                session_id,
++                exc_info=True,
++                extra={"session_id": session_id},
++            )
++
++    def _turn_ended(self, session_id: str, *, ok: bool, has_buffered: bool) -> None:
++        usage = self._turn_usage.pop(session_id, None)
++        if self.block_for(session_id) is None:
++            return
++        state = self.state(session_id)
++        state.client_token = self._client_token(session_id)
++        if not ok:
++            # A failed or interrupted turn never resets (design section 6.4).
++            return
++        event = asyncio.Event()
++        previous = self._pending_end.get(session_id)
++        self._pending_end[session_id] = event
++
++        async def _run() -> None:
++            try:
++                if previous is not None:
++                    with contextlib.suppress(TimeoutError):
++                        await asyncio.wait_for(previous.wait(), timeout=BUILDER_TIMEOUT_S * 3)
++                await self.on_turn_end(session_id, usage or {}, has_buffered=has_buffered)
++            except Exception:  # noqa: BLE001 - never fail the runner on a reset problem
++                _logger.warning(
++                    "state reset: turn-end handling failed for %s",
++                    session_id,
++                    exc_info=True,
++                    extra={"session_id": session_id},
++                )
++            finally:
++                event.set()
++                if self._pending_end.get(session_id) is event:
++                    self._pending_end.pop(session_id, None)
++
++        del state  # created eagerly so a later turn start sees the session as managed
++        try:
++            task = asyncio.get_running_loop().create_task(_run(), name=f"state-reset-{session_id}")
++        except RuntimeError:
++            event.set()
++            self._pending_end.pop(session_id, None)
++            return
++        self._tasks.add(task)
++        task.add_done_callback(self._tasks.discard)
++
++    async def on_turn_end(
++        self, session_id: str, usage: Mapping[str, Any], *, has_buffered: bool = False
++    ) -> None:
++        """End-of-turn rules: hard, soft, soft notice, shadow pack, turn record."""
++        block = self.block_for(session_id)
++        if block is None:
++            return
++        state = await self._hydrate(session_id, block)
++        fill = _int(usage.get("context_tokens"))
++        model = usage.get("model") if isinstance(usage.get("model"), str) else state.last_model
++        now = self._clock()
++        replayed = usage.get("history_replayed") is True
++        if fill is not None:
++            state.last_fill = fill
++        state.last_llm_ts = now
++        state.last_model = cast(str | None, model)
++        state.turns_since_reset += 1
++        settings = await self.resolve_settings(session_id, block, state.last_model)
++        if settings is None or not state.run_dir:
++            return
++        log = TelemetryLog(state.run_dir)
++        if replayed and state.start_decision not in ("loss_replay", "loss_pack", "cold", "pack_resume"):
++            # The executor replayed history although the runner saw a live process:
++            # the inner CLI was evicted, or a failed turn closed the client.
++            self._log_replay(session_id, state, settings, None, reported_by="executor")
++            if state.packs_so_far >= 1:
++                state.force_pack_next = True
++        history = self._histories.get(session_id) or []
++        stats = turn_tool_stats(history[state.turn_history_start :])
++        self._write_post_reset(log, session_id, state, usage, stats)
++        if state.pending_replay is not None:
++            pending = state.pending_replay
++            state.pending_replay = None
++            log.append(
++                {
++                    "k": "replay_after",
++                    "ts": _now_iso(now),
++                    "session": session_id,
++                    "turn": state.turn,
++                    "replay_turn": pending.get("turn"),
++                    "fill_after": fill,
++                }
++            )
++        decision = Decision("none")
++        if fill is not None and not has_buffered:
++            run_dir = state.run_dir
++
++            async def _checkpoint_ok() -> bool:
++                return await self._checkpoint_ok(run_dir)
++
++            decision = await decide_turn_end(state, settings, fill, _checkpoint_ok)
++        if decision.decision in ("soft_wait", "skip_min_turns"):
++            state.soft_notice_pending = True
++        elif decision.decision == "none":
++            state.soft_notice_pending = False
++        self._write_turn_record(log, session_id, state, settings, usage, stats, decision)
++        if decision.trigger is not None:
++            await self._wait_assistant_persisted(session_id)
++            await self.reset(
++                session_id,
++                block,
++                settings,
++                trigger=decision.trigger,
++                fill_before=fill,
++                incoming=None,
++                incoming_id=None,
++                idle_s=0.0,
++            )
++            return
++        shadow_from = _int(settings.get("shadow_pack_from_tokens")) or 0
++        if shadow_from > 0 and fill is not None and fill >= shadow_from:
++            await self.shadow_pack(session_id, block, state, fill)
++
++    async def _checkpoint_ok(self, run_dir: str) -> bool:
++        argv = render_command(["swarmctl", "checkpoint", "--run", run_dir, "--check"], {})
++        result = await self._run(argv, CHECK_TIMEOUT_S)
++        return result.returncode == 0
++
++    async def _wait_assistant_persisted(self, session_id: str) -> None:
++        """Wait briefly until the newest stored item is not the turn's user message.
++
++        Keeps the stored order assistant -> compaction at a turn-end reset.
++        """
++        deadline = time.monotonic() + ASSISTANT_PERSIST_WAIT_S
++        while time.monotonic() < deadline:
++            newest = await self._newest_item(session_id)
++            if newest is None:
++                return
++            if not (newest.get("type") == "message" and newest.get("role") == "user"):
++                return
++            await asyncio.sleep(0.25)
++
++    def _write_post_reset(
++        self,
++        log: TelemetryLog,
++        session_id: str,
++        state: ConvState,
++        usage: Mapping[str, Any],
++        stats: Mapping[str, Any],
++    ) -> None:
++        if state.post_reset_left <= 0:
++            return
++        state.post_reset_left -= 1
++        log.append(
++            {
++                "k": "post_reset",
++                "ts": _now_iso(self._clock()),
++                "session": session_id,
++                "turn": state.turn,
++                "turns_since_reset": state.turns_since_reset,
++                "fill_after": _int(usage.get("context_tokens")),
++                "cache_read_first_call": _int(usage.get("first_call_cache_read_tokens")),
++                "api_calls": _int(usage.get("api_calls")),
++                "skills_loaded": stats.get("skills_loaded"),
++                "reads": stats.get("reads"),
++                "first_action": stats.get("first_action"),
++            }
++        )
++
++    def _write_turn_record(
++        self,
++        log: TelemetryLog,
++        session_id: str,
++        state: ConvState,
++        settings: Mapping[str, Any],
++        usage: Mapping[str, Any],
++        stats: Mapping[str, Any],
++        decision: Decision,
++    ) -> None:
++        history = self._histories.get(session_id) or []
++        human = False
++        for item in reversed(history[: state.turn_history_start]):
++            if item.get("type") == "message" and item.get("role") == "user":
++                human = is_human_typed(message_text(item))
++                break
++        log.append(
++            {
++                "k": "turn",
++                "ts_start": _now_iso(state.turn_start_ts) if state.turn_start_ts else None,
++                "ts_end": _now_iso(state.last_llm_ts),
++                "session": session_id,
++                "turn": state.turn,
++                "model": state.last_model,
++                "status": "ok",
++                "fill": _int(usage.get("context_tokens")),
++                "cache_read": _int(usage.get("cache_read_input_tokens")),
++                "cache_write": _int(usage.get("cache_creation_input_tokens")),
++                "output": _int(usage.get("output_tokens")),
++                "api_calls": _int(usage.get("api_calls")),
++                "history_replayed": usage.get("history_replayed"),
++                "soft": settings.get("soft_tokens"),
++                "hard": settings.get("hard_tokens"),
++                "cold_min": settings.get("cold_min_tokens"),
++                "loss_min": settings.get("loss_min_tokens"),
++                "loss_mode": settings.get("loss_mode"),
++                "mode": settings.get("mode"),
++                "config_sha": settings.get("config_sha"),
++                "turns_since_reset": state.turns_since_reset,
++                "resets_so_far": state.resets_so_far,
++                "last_rebuild": state.last_rebuild,
++                "start_decision": state.start_decision,
++                "in_flight": self._in_flight(state.run_dir),
++                "human_typed": human,
++                "decision": decision.decision,
++                "tools": stats.get("tools"),
++                "denials": stats.get("denials"),
++            }
++        )
++
++    @staticmethod
++    def _in_flight(run_dir: str | None) -> int | None:
++        if not run_dir:
++            return None
++        try:
++            text = (Path(run_dir) / "todo.md").read_text(encoding="utf-8", errors="replace")
++        except OSError:
++            return None
++        return len(_IN_FLIGHT_RE.findall(text))
++
++    # ----- pack building and reset ------------------------------------------------
++
++    async def _write_inputs(self, session_id: str, workdir: Path) -> tuple[Path, Path, int]:
++        """Voice file and timers file for the builder.
++
++        Voice lines, in stored order: user items as ``{id, ts, text}`` and
++        assistant messages, whole, as ``{id, ts, role: "assistant", text}``.
++        The builder never puts assistant lines in the ledger; it quotes the
++        tail of the one before a short user answer as that answer's context
++        and owns the size cap (swarmctl ``SHORT_ANSWER_CONTEXT``; needs
++        swarmctl >= item 065, which checks ``role``).
++        The returned count is the number of user lines. The incoming item of
++        a turn-start reset is left out by the builder (``--exclude-item-id``),
++        matched on the ``id`` key written here.
++        """
++        items = await self._server_items(session_id)
++        voice = workdir / "voice.jsonl"
++        count = 0
++        # A user's ``/skill args`` is stored as an ``is_meta`` message (skill text +
++        # ``<user_request>``) paired with a ``slash_command`` item of the same
++        # response id: those carry the user's words and stay. Every other
++        # ``is_meta`` message (an external wake, injected context) is not
++        # human-typed and never reaches the voice ledger (swarm item 074).
++        skill_responses = {
++            it.get("response_id")
++            for it in items
++            if it.get("type") == "slash_command" and it.get("response_id")
++        }
++        with voice.open("w", encoding="utf-8") as handle:
++            for item in items:
++                if item.get("type") != "message":
++                    continue
++                if item.get("role") == "assistant":
++                    said = message_text(item)
++                    if not said.strip():
++                        continue
++                    ats = _parse_ts(item.get("created_at"))
++                    handle.write(
++                        json.dumps(
++                            {
++                                "id": item.get("id"),
++                                "ts": _now_iso(ats) if ats is not None else None,
++                                "role": "assistant",
++                                "text": said,
++                            }
++                        )
++                        + "\n"
++                    )
++                    continue
++                if item.get("role") != "user":
++                    continue
++                entry: _JsonObject = {}
++                if item.get("is_meta") is True:
++                    if item.get("response_id") not in skill_responses:
++                        continue
++                    entry = {"is_meta": True, "skill_invocation": True}
++                text = message_text(item)
++                ts = _parse_ts(item.get("created_at"))
++                handle.write(
++                    json.dumps(
++                        {
++                            "id": item.get("id"),
++                            "ts": _now_iso(ts) if ts is not None else None,
++                            "text": text,
++                            **entry,
++                        }
++                    )
++                    + "\n"
++                )
++                count += 1
++        timers = workdir / "timers.json"
++        timers.write_text(json.dumps(self._timers(session_id)), encoding="utf-8")
++        return voice, timers, count
++
++    async def build_pack(
++        self,
++        session_id: str,
++        block: Mapping[str, Any],
++        *,
++        exclude_id: str | None,
++        trigger: str | None = None,
++        fill_before: int | None = None,
++        reset_number: int | None = None,
++    ) -> tuple[str | None, _JsonObject, CommandResult | None]:
++        """Run the builder; returns ``(pack or None, stats, result)``.
++
++        *trigger*, *fill_before* and *reset_number* reach the pack's section 10
++        as ``--trigger/--fill-before/--reset-number`` (swarmctl >= item 065;
++        an older swarmctl exits 2 on them and the reset is skipped).
++        """
++        with tempfile.TemporaryDirectory(prefix="state-pack-") as tmp:
++            workdir = Path(tmp)
++            voice, timers, voice_count = await self._write_inputs(session_id, workdir)
++            stats_file = workdir / "stats.json"
++            template = list(block.get("command") or DEFAULT_PACK_COMMAND)
++            argv = render_command(
++                template,
++                {
++                    "session_id": session_id,
++                    "voice_file": str(voice),
++                    "timers_file": str(timers),
++                    "run_dir": self.state(session_id).run_dir or "",
++                },
++            )
++            joined = " ".join(str(t) for t in template)
++            if "{timers_file}" not in joined:
++                argv += ["--timers", str(timers)]
++            if exclude_id:
++                argv += ["--exclude-item-id", exclude_id]
++            if trigger:
++                argv += ["--trigger", trigger]
++            if fill_before is not None:
++                argv += ["--fill-before", str(fill_before)]
++            if reset_number is not None:
++                argv += ["--reset-number", str(reset_number)]
++            argv += ["--stats-json", str(stats_file)]
++            result = await self._run(argv, BUILDER_TIMEOUT_S)
++            stats: _JsonObject = {"voice_messages": voice_count}
++            with contextlib.suppress(OSError, json.JSONDecodeError):
++                loaded = json.loads(stats_file.read_text(encoding="utf-8"))
++                if isinstance(loaded, dict):
++                    stats.update(loaded)
++            if result.returncode != 0 or not result.stdout.strip():
++                return None, stats, result
++            return result.stdout, stats, result
++
++    async def reset(
++        self,
++        session_id: str,
++        block: Mapping[str, Any],
++        settings: Mapping[str, Any],
++        *,
++        trigger: str,
++        fill_before: int | None,
++        incoming: Mapping[str, Any] | None,
++        incoming_id: str | None,
++        idle_s: float | None,
++    ) -> bool:
++        """Build the pack, store it, swap the history and release the harness process."""
++        state = self.state(session_id)
++        run_dir = state.run_dir
++        if not run_dir:
++            return False
++        log = TelemetryLog(run_dir)
++        pack, stats, result = await self.build_pack(
++            session_id,
++            block,
++            exclude_id=incoming_id,
++            trigger=trigger,
++            fill_before=fill_before,
++            reset_number=state.resets_so_far + 1,
++        )
++        base: _JsonObject = {
++            "ts": _now_iso(self._clock()),
++            "session": session_id,
++            "turn": state.turn,
++            "trigger": trigger,
++            "fill_before": fill_before,
++            "model": state.last_model,
++            "soft": settings.get("soft_tokens"),
++            "hard": settings.get("hard_tokens"),
++            "config_sha": settings.get("config_sha"),
++            "source": settings.get("source"),
++            "turns_since_reset": state.turns_since_reset,
++            "seconds_since_last_llm": None if idle_s is None else int(idle_s),
++        }
++        if pack is None:
++            log.append(
++                {
++                    "k": "skip",
++                    **base,
++                    "decision": "skip_builder_failed",
++                    "builder_rc": None if result is None else result.returncode,
++                    "builder_timed_out": bool(result and result.timed_out),
++                    "builder_stderr": (result.stderr if result else "")[-400:],
++                }
++            )
++            _logger.warning(
++                "state reset skipped for %s: builder failed (rc=%s)",
++                session_id,
++                None if result is None else result.returncode,
++                extra={"session_id": session_id},
++            )
++            return False
++        pack_bytes = len(pack.encode("utf-8"))
++        estimate = START_CONTEXT_ESTIMATE + int(pack_bytes / BYTES_PER_TOKEN)
++        timers = self._timers(session_id)
++        record: _JsonObject = {
++            "k": "reset",
++            **base,
++            "n": state.resets_so_far + 1,
++            "pack_bytes": pack_bytes,
++            "pack_sha": stats.get("pack_sha") or hashlib.sha256(pack.encode()).hexdigest()[:12],
++            "builder_ms": None if result is None else result.elapsed_ms,
++            "sections": stats.get("sections"),
++            "clipped": stats.get("clipped"),
++            "ledger_messages": stats.get("ledger_messages"),
++            "in_flight": stats.get("in_flight"),
++            "unfolded_completions": stats.get("unfolded_completions"),
++            "timers_listed": len(timers),
++            "incoming_item_id": incoming_id,
++            "fill_estimate": estimate,
++            "messages": 3 if incoming is not None else 2,
++        }
++        messages = build_compaction_messages(pack, incoming)
++        newest = await self._newest_item(session_id)
++        last_item_id = (newest or {}).get("id") or incoming_id or "unknown"
++        try:
++            resp = await self._server.post(
++                f"/v1/sessions/{session_id}/events",
++                json={
++                    "type": "compaction",
++                    "data": {
++                        "summary": f"[state pack v2, {pack_bytes // 1024} KB, trigger {trigger}]",
++                        "model": SUMMARY_MODEL,
++                        "last_item_id": last_item_id,
++                        "token_count": fill_before or 0,
++                        "compacted_messages": messages,
++                        "reset": record,
++                    },
++                },
++                timeout=10.0,
++            )
++            stored = resp.status_code < 400
++        except httpx.HTTPError:
++            stored = False
++        if not stored:
++            log.append({"k": "skip", **base, "decision": "skip_store_failed"})
++            return False
++        self._histories[session_id] = messages if incoming is None else [*messages[:2], dict(incoming)]
++        if self._has_process(session_id):
++            await self._release(session_id)
++        state.last_fill = estimate
++        state.turns_since_reset = 0
++        state.resets_so_far += 1
++        state.packs_so_far += 1
++        state.last_rebuild = "pack"
++        state.post_reset_left = POST_RESET_TURNS
++        state.soft_notice_pending = False
++        state.force_pack_next = False
++        log.append(record)
++        self._publish(
++            session_id,
++            {"type": "response.compaction.completed", "task_id": session_id, "total_tokens": estimate},
++        )
++        _logger.info(
++            "state reset for %s: trigger=%s fill=%s pack=%d B",
++            session_id,
++            trigger,
++            fill_before,
++            pack_bytes,
++            extra={"session_id": session_id},
++        )
++        return True
++
++    async def shadow_pack(
++        self, session_id: str, block: Mapping[str, Any], state: ConvState, fill: int
++    ) -> None:
++        """Build (not apply) a pack and keep it under ``telemetry/`` (design section 6.8)."""
++        if not state.run_dir:
++            return
++        # No reset number: a shadow pack is never applied (swarmctl would derive one).
++        pack, stats, result = await self.build_pack(
++            session_id, block, exclude_id=None, trigger="shadow", fill_before=fill
++        )
++        telemetry = Path(state.run_dir) / "telemetry"
++        band = fill_band(fill)
++        if pack is not None:
++            with contextlib.suppress(OSError):
++                telemetry.mkdir(parents=True, exist_ok=True)
++                (telemetry / "shadow-latest.md").write_text(pack, encoding="utf-8")
++                if band not in state.shadow_bands:
++                    target = telemetry / f"shadow-{band}.md"
++                    if not target.exists():
++                        target.write_text(pack, encoding="utf-8")
++                    state.shadow_bands.add(band)
++        TelemetryLog(state.run_dir).append(
++            {
++                "k": "shadow",
++                "ts": _now_iso(self._clock()),
++                "session": session_id,
++                "turn": state.turn,
++                "fill": fill,
++                "band": band,
++                "ok": pack is not None,
++                "pack_bytes": None if pack is None else len(pack.encode("utf-8")),
++                "builder_ms": None if result is None else result.elapsed_ms,
++                "builder_rc": None if result is None else result.returncode,
++                "sections": stats.get("sections"),
++            }
++        )
+--- a/omnigent/runner/tool_dispatch.py
++++ b/omnigent/runner/tool_dispatch.py
+@@ -4298,8 +4298,64 @@
+         return
+     finally:
+         _app.unregister_timer(conversation_id, timer_id)
++
++
++def _note_timer_for_state_reset(conversation_id: str | None, output: str) -> None:
++    """Remember a set timer so a state-reset pack can list it (not re-arm it)."""
++    if not conversation_id:
++        return
++    try:
++        result = json.loads(output)
++    except (TypeError, ValueError):
++        return
++    if not isinstance(result, dict) or not isinstance(result.get("timer_id"), str):
++        return
++    import contextlib
++    import time
++    from datetime import UTC, datetime
+ 
++    from omnigent.runner import app as _app
+ 
++    fire_at = result.get("fire_at")
++    fire_at_epoch: float | None = None
++    if isinstance(fire_at, str):
++        with contextlib.suppress(ValueError):
++            fire_at_epoch = datetime.fromisoformat(fire_at.replace("Z", "+00:00")).timestamp()
++    seconds = result.get("seconds")
++    if fire_at_epoch is None and isinstance(seconds, int | float):
++        fire_at_epoch = time.time() + float(seconds)
++    _app.note_timer(
++        conversation_id,
++        result["timer_id"],
++        {
++            "durable": result.get("durable") is True,
++            "seconds": seconds,
++            "repeat": result.get("repeat") is True,
++            "note": result.get("note"),
++            "set_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
++            "fire_at_epoch": fire_at_epoch,
++            "fires_at": (
++                datetime.fromtimestamp(fire_at_epoch, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
++                if fire_at_epoch is not None
++                else None
++            ),
++        },
++    )
++
++
++def _forget_timer_for_state_reset(
++    conversation_id: str | None, args: _JsonObject, output: str
++) -> None:
++    """Drop a cancelled timer from the state-reset list."""
++    timer_id = args.get("timer_id")
++    if not conversation_id or not isinstance(timer_id, str) or '"error"' in output:
++        return
++    from omnigent.runner import app as _app
++
++    _app.forget_timer(conversation_id, timer_id)
++
++
++
+ async def _execute_timer_cancel(
+     args: _JsonObject,
+     *,
+@@ -6752,11 +6808,13 @@
+                     server_client=server_client,
+                     conversation_id=conversation_id,
+                 )
++                _note_timer_for_state_reset(conversation_id, output)
+             else:
+                 output = await _execute_timer_cancel(
+                     args,
+                     conversation_id=conversation_id,
+                 )
++                _forget_timer_for_state_reset(conversation_id, args, output)
+         elif tool_name in _TASK_LIFECYCLE_TOOLS:
+             output = await _execute_task_lifecycle_tool(
+                 args,
+--- a/omnigent/runtime/harnesses/process_manager.py
++++ b/omnigent/runtime/harnesses/process_manager.py
+@@ -1029,7 +1029,31 @@
+         :returns: ``True`` if a subprocess entry exists.
+         """
+         return conversation_id in self._entries
++
++    def has_live_session(self, conversation_id: str) -> bool:
++        """Whether a registered subprocess exists and has not visibly died.
++
++        The same checks :meth:`get_client` uses before respawning (exited
++        process, vanished Unix socket), without I/O.
++
++        :param conversation_id: AP-allocated conversation id.
++        :returns: ``True`` if the registered subprocess looks alive.
++        """
++        entry = self._entries.get(conversation_id)
++        if entry is None or entry.process.returncode is not None:
++            return False
++        socket_path = getattr(entry, "socket_path", None)
++        return IS_WINDOWS or socket_path is None or socket_path.exists()
+ 
++    def registered_client(self, conversation_id: str) -> httpx.AsyncClient | None:
++        """The registered client (its identity changes when the process is replaced).
++
++        :param conversation_id: AP-allocated conversation id.
++        :returns: The registered client, or ``None`` when no process is registered.
++        """
++        entry = self._entries.get(conversation_id)
++        return entry.client if entry is not None else None
++
+     def has_active_turn(self, conversation_id: str) -> bool:
+         """
+         Check whether the given conversation has an in-flight

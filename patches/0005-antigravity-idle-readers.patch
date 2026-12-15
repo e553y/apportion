@@ -1,0 +1,448 @@
+Omnigent 0.18.0 patch 0005: Antigravity idle readers (base: Omnigent 0.18.0, upstream tag v0.18.0)
+Modified by e553y.
+
+Apache-2.0 Section 4(b) notice of changes:
+  The 3 existing files listed below were modified from upstream Omnigent 0.18.0
+  (upstream tag v0.18.0, Copyright Databricks, Inc., licensed under Apache-2.0)
+  by e553y.
+  All modifications are distributed under the Apache License, Version 2.0.
+
+Summary:
+  Backs off repeated connection errors and slows rotation polling while an
+  Antigravity session is idle, waking on new turns and propagating shutdown
+  cancellations cleanly. Cancels the bound reader task when a terminal closes
+  and skips attaching a reader to a terminal removed or replaced during start-up.
+
+Target version: 0.18.0
+Files (3):
+# MANIFEST_FORMAT: FILE <relpath> <before_sha256|ABSENT> <after_sha256>
+# FILE omnigent/harnesses/antigravity_native/reader.py 5eee3c918051aad93a9f311434cee65d7b2488829e026b605df17175d4b86e3c c0ae2afbcb721b1eeb2039656f4c8744d195a747b300d07bf15d51972cf24e55
+# FILE omnigent/inner/terminal.py 933c7d6bff49ceaf900243b77bba0e3fdd588077d96b1aa65d9a1b39cb7ac86f 0b24ff227155922c863eef12378e8e6afc0c00f1e2e2e90ce14834af463a3708
+# FILE omnigent/runner/native/orchestration.py 3ee910041e531a20b0f2318f6db948a9029e8e283911e1434ba7f8364fc4aa71 e6e8d93b0b1f36a2a0a03be9626d778202633fa06c27cc13141dc807abf24fda
+
+--- a/omnigent/harnesses/antigravity_native/reader.py
++++ b/omnigent/harnesses/antigravity_native/reader.py
+@@ -131,6 +131,9 @@
+ # this off the hot path — far slower than the per-turn poll cadence so it does not
+ # hammer the loopback RPC.
+ _DEFAULT_ROTATION_INTERVAL_S = 3.0
++_IDLE_ROTATION_INTERVAL_S = 30.0
++_ROTATION_STARTUP_GRACE_S = 60.0
++_CONNECT_RETRY_CAP_S = 60.0
+ 
+ # Backoff between connect-stream re-entries in :func:`_stream_loop`. In steady
+ # state the re-opened stream blocks awaiting frames, so this delay is paid only
+@@ -844,6 +847,7 @@
+     skip_cascade_ids: frozenset[str],
+     on_rotation: Callable[[str], None],
+     on_quiescent: Callable[[], Awaitable[None]] | None = None,
++    state: _ReaderState | None = None,
+ ) -> None:
+     """
+     Poll ``GetAllCascadeTrajectories`` for a ``/clear`` rotation, then signal once.
+@@ -865,13 +869,11 @@
+     cancels this task): the detector deliberately does NOT consult the reader's
+     ``stop`` predicate, so it never races the bounded body loop's shared
+     iteration counter under test. Best-effort: a fetch failure
+-    (``httpx.HTTPError`` / ``ValueError``) is logged and skipped (the next tick
+-    retries) so a transient agy fault never kills the detector. A benign
+-    ``httpx.ConnectError`` (connection refused — the port is already gone during
+-    teardown/rotation/shutdown before this task is cancelled) is logged at DEBUG
+-    rather than WARNING to avoid spamming the log every tick; every other
+-    ``httpx.HTTPError`` (e.g. a hung-but-listening port raising ``ReadTimeout``)
+-    still WARNs because it signals a real fault.
++    is retried so a transient agy fault never kills the detector. Consecutive
++    ``httpx.ConnectError`` retries back off up to one minute. After the bound
++    cascade reports idle twice, checks slow until activity or an error. An open
++    turn wakes a slowed detector and starts a fresh idle streak. A new binding
++    with no committed steps gets a grace period to discover the first TUI cascade.
+ 
+     :param port: Validated connect-RPC port (the bound reader's port).
+     :param bound_cascade_id: The cascade id the reader is currently bound to.
+@@ -884,30 +886,45 @@
+         cascade has reported idle on :data:`_QUIESCENT_TICKS_TO_CLOSE`
+         consecutive ticks. Unlike ``on_rotation`` this does NOT end the detector:
+         a session can go idle and busy again many times over its life. It exists
+-        so a turn the step-based close missed cannot strand the session forever —
+-        the cost of a miss becomes one interval, not a permanent hang.
++        so a turn the step-based close missed can still be reconciled.
++    :param state: Shared reader state for turn-open wakeups and first-cascade grace.
+     :returns: None.
+     """
++    clock = asyncio.get_running_loop().time
++    startup_deadline = clock() + _ROTATION_STARTUP_GRACE_S
++    turn_opened = state.turn_opened if state is not None else None
+     idle_ticks = 0
++    connect_retry_s = 0.0
++    delay_s = interval_s
+     while True:
+-        await _sleep(interval_s)
++        if turn_opened is not None and connect_retry_s == 0 and delay_s > interval_s:
++            with contextlib.suppress(TimeoutError):
++                async with asyncio.timeout(delay_s):
++                    await turn_opened.wait()
++        else:
++            await _sleep(delay_s)
++        if turn_opened is not None and turn_opened.is_set():
++            turn_opened.clear()
++            idle_ticks = 0
++        delay_s = interval_s
+         try:
+             body = await asyncio.to_thread(get_all_cascade_trajectories, port)
+         except httpx.ConnectError as exc:
+-            # Connection refused is benign here: the agy port is gone because the
+-            # terminal is being torn down / rotated / shut down before this
+-            # detector task is cancelled. No spawn or leak — the next tick retries
+-            # and the supervisor cancels us — so log at DEBUG to avoid spam.
++            idle_ticks = 0
++            connect_retry_s = min(_CONNECT_RETRY_CAP_S, 2 * max(interval_s, connect_retry_s))
++            delay_s = connect_retry_s
+             _logger.debug(
+-                "agy rotation detector: GetAllCascadeTrajectories connect refused "
+-                "(port likely gone during teardown); retrying: "
+-                "bound_cascade=%s port=%s error=%r",
++                "agy rotation detector: GetAllCascadeTrajectories connection failed; "
++                "retrying in %.1fs: bound_cascade=%s port=%s error=%r",
++                delay_s,
+                 bound_cascade_id,
+                 port,
+                 exc,
+             )
+             continue
+         except (httpx.HTTPError, ValueError) as exc:
++            idle_ticks = 0
++            connect_retry_s = 0.0
+             _logger.warning(
+                 "agy rotation detector: GetAllCascadeTrajectories failed; retrying: "
+                 "bound_cascade=%s port=%s error=%r",
+@@ -916,16 +933,26 @@
+                 exc,
+             )
+             continue
++        connect_retry_s = 0.0
+         summaries = body.get("trajectorySummaries")
+         if not isinstance(summaries, dict):
++            idle_ticks = 0
+             continue
+-        if on_quiescent is not None:
+-            if _cascade_is_idle(summaries, bound_cascade_id):
+-                idle_ticks += 1
+-                if idle_ticks == _QUIESCENT_TICKS_TO_CLOSE:
+-                    await on_quiescent()
+-            else:
+-                idle_ticks = 0
++        # A turn opened while this RPC was in flight. Its summary may predate
++        # the turn, so start counting with the next fetch.
++        if turn_opened is not None and turn_opened.is_set():
++            idle_ticks = 0
++        elif _cascade_is_idle(summaries, bound_cascade_id):
++            idle_ticks += 1
++            if idle_ticks == _QUIESCENT_TICKS_TO_CLOSE and on_quiescent is not None:
++                await on_quiescent()
++            waiting_for_first_cascade = (
++                state is not None and not state.seen and clock() < startup_deadline
++            )
++            if idle_ticks >= _QUIESCENT_TICKS_TO_CLOSE and not waiting_for_first_cascade:
++                delay_s = max(interval_s, _IDLE_ROTATION_INTERVAL_S)
++        else:
++            idle_ticks = 0
+         new_cascade_id = _detect_rotated_cascade(summaries, bound_cascade_id)
+         if new_cascade_id is None or new_cascade_id in skip_cascade_ids:
+             continue
+@@ -990,8 +1017,8 @@
+     interrupts that wedged read. This function then RETURNS the new cascade id so
+     :func:`run_reader_with_bridge` can rotate the Omnigent session and rebind. When
+     the body ends on its own (the ``stop`` predicate fired, or the stream+poll both
+-    exited) it returns ``None``; an EXTERNAL cancellation of this coroutine (no
+-    rotation recorded) propagates rather than being mistaken for a rotation.
++    exited) it returns ``None``. An external cancellation propagates even
++    when a rotation was recorded.
+ 
+     :param bridge_dir: Native Antigravity bridge directory (identifies the
+         session whose agy conversation to mirror).
+@@ -1032,6 +1059,7 @@
+         seen=set(),
+         interacted=set(),
+         port=port,
++        turn_opened=asyncio.Event(),
+     )
+ 
+     # Task T-G: the rotation detector records the new cascade id here and the
+@@ -1067,8 +1095,8 @@
+         # Turn-close BACKSTOP. The step-based close (``_is_turn_close_step``) is the
+         # fast path; this fires only when agy itself has reported the cascade idle
+         # and Omnigent still believes a turn is open — i.e. the close was missed.
+-        # Reconciliation rather than edge detection, so a missed/unknown/reordered
+-        # step costs one detector interval instead of stranding the session.
++        # The detector reconciles missed closes after two idle observations
++        # for the open turn.
+         if not state.turn_active:
+             return
+         state.turn_active = False
+@@ -1139,19 +1167,19 @@
+             skip_cascade_ids=skip_cascade_ids,
+             on_rotation=_on_rotation,
+             on_quiescent=_close_turn_if_stranded,
++            state=state,
+         ),
+         name="antigravity-rotation-detector",
+     )
+ 
++    supervisor_task = asyncio.current_task()
+     try:
+         await body_task
+     except asyncio.CancelledError:
+         # A rotation cancels the body on purpose (``_on_rotation`` set
+         # ``rotation_holder`` before cancelling), so fall through to return the new
+-        # cascade id. An EXTERNAL cancellation of ``supervise_reader`` (shutdown)
+-        # arrives with NO rotation recorded — re-raise so it propagates rather than
+-        # being swallowed as a phantom rotation.
+-        if not rotation_holder:
++        # cascade id unless shutdown also cancelled the supervisor.
++        if not rotation_holder or (supervisor_task is not None and supervisor_task.cancelling()):
+             raise
+     finally:
+         # Stop the rotation detector (it may still be sleeping between ticks) and
+@@ -1196,6 +1224,11 @@
+                 with contextlib.suppress(asyncio.CancelledError, Exception):
+                     await pending
+ 
++    # Cleanup suppresses cancellation from child tasks. A new cancellation
++    # directed at the supervisor during cleanup still has to propagate.
++    if supervisor_task is not None and supervisor_task.cancelling():
++        raise asyncio.CancelledError
++
+     # Report how many committed steps (turns) this run mirrored for the bound
+     # cascade. The caller uses a count of 0 to distinguish "first TUI-minted
+     # cascade adoption" (the cold-start StartCascade phantom never took a turn)
+@@ -1241,6 +1274,8 @@
+         committed ``message`` is posted (stream path only).
+     :param turn_active: Whether a turn is currently considered open (a RUNNING
+         edge fired and no closing IDLE edge yet).
++    :param turn_opened: Optional wake signal for the rotation detector, set
++        after a committed step opens a turn.
+     :param posted_model_enum: The last model enum already mirrored via
+         ``external_model_change``. ``None`` = none posted yet.  Tracks the raw
+         enum (NOT the displayName) so de-dup comparison is enum-stable.
+@@ -1287,6 +1322,7 @@
+     delta_chunks: dict[int, int] = field(default_factory=dict)
+     reasoning_prefixes: dict[int, str] = field(default_factory=dict)
+     turn_active: bool = False
++    turn_opened: asyncio.Event | None = field(default=None, repr=False)
+     posted_model_enum: str | None = None
+     model_catalog: dict[str, object] | None = None
+     port: int = 0
+@@ -1320,7 +1356,7 @@
+ 
+     A poll failure — ``httpx.HTTPError`` (transport AND non-2xx) or ``ValueError``
+     (a non-JSON 200 body) — is logged and swallowed so a transient fault never
+-    kills the loop; the next poll recovers.
++    kills the loop. Consecutive connection failures back off up to one minute.
+ 
+     :param port: Validated connect-RPC port.
+     :param cascade_id: agy cascade id (equal to the conversation id).
+@@ -1333,10 +1369,26 @@
+     :param stop: Predicate consulted once per iteration; ``True`` exits.
+     :returns: None.
+     """
++    connect_retry_s = 0.0
+     while not stop():
+         try:
+             steps = await asyncio.to_thread(get_trajectory_steps, port, cascade_id)
++        except httpx.ConnectError as exc:
++            if connect_retry_s == 0:
++                _logger.warning(
++                    "agy RPC reader poll connection failed; backing off: "
++                    "cascade=%s port=%s error=%r",
++                    cascade_id,
++                    port,
++                    exc,
++                )
++            connect_retry_s = min(
++                _CONNECT_RETRY_CAP_S, max(1.0, poll_interval_s, 2 * connect_retry_s)
++            )
++            await _sleep(connect_retry_s)
++            continue
+         except httpx.HTTPError as exc:
++            connect_retry_s = 0.0
+             _logger.warning(
+                 "agy RPC reader poll failed (transport/status); retrying: "
+                 "cascade=%s port=%s error=%r",
+@@ -1347,6 +1399,7 @@
+             await _sleep(poll_interval_s)
+             continue
+         except ValueError as exc:
++            connect_retry_s = 0.0
+             # A 2xx whose body was not valid JSON. Treat as transient like an
+             # HTTP error: log and keep polling rather than crash the loop.
+             _logger.warning(
+@@ -1359,6 +1412,7 @@
+             await _sleep(poll_interval_s)
+             continue
+ 
++        connect_retry_s = 0.0
+         for step in steps:
+             await _process_committed_step(
+                 step,
+@@ -1525,12 +1579,12 @@
+             prefixes=state.prefixes,
+             delta_chunks=state.delta_chunks,
+         )
+-        state.turn_active = await _emit_step(
++        await _emit_step(
+             step,
+             client=client,
+             session_id=session_id,
+             cascade_id=cascade_id,
+-            turn_active=state.turn_active,
++            state=state,
+         )
+         # Telemetry: model-change detection on USER_INPUT (design §10.4).
+         await _maybe_emit_model_change(
+@@ -2268,40 +2322,47 @@
+     client: httpx.AsyncClient,
+     session_id: str,
+     cascade_id: str,
+-    turn_active: bool,
+-) -> bool:
++    state: _ReaderState,
++) -> None:
+     """
+     Emit one new step's status edges + mapped conversation items.
+ 
+     Replicates the transcript parser's ordering: a RUNNING status edge (when this
+     step opens a turn) is posted BEFORE the step's items, and an IDLE edge (when
+     this step closes the turn) AFTER them. Status edges fire only on a real
+-    transition, deduped via the ``turn_active`` flag threaded through the loop.
++    transition in the shared reader state. The quiescent backstop can close the
++    turn while a mapped event is posting, so each transition checks the current
++    flag and other steps leave it untouched.
+ 
+     :param step: One new (not-yet-seen) RPC step dict.
+     :param client: HTTP client for Omnigent event posts.
+     :param session_id: Omnigent conversation id to mirror into.
+     :param cascade_id: agy cascade id (namespaces response/call ids).
+-    :param turn_active: Whether a turn is currently considered open on entry.
+-    :returns: The updated ``turn_active`` flag after this step.
+-    """
+-    if _is_user_turn_step(step) and not turn_active:
+-        turn_active = True
++    :param state: Shared reader state for turn transitions.
++    :returns: None.
++    """
++    if _is_user_turn_step(step) and not state.turn_active:
+         await _post_event(client, session_id, _status_event(_STATUS_RUNNING))
+-
+-    for event in map_step_to_events(step, conversation_id=cascade_id):
+-        await _post_event(client, session_id, event)
+-
+-    if _is_turn_close_step(step) and turn_active:
+-        turn_active = False
++        state.turn_active = True
++        if state.turn_opened is not None:
++            state.turn_opened.set()
++
++    close_status = None
++    if _is_turn_close_step(step) and state.turn_active:
++        # Claim the step-based close before posting items so the backstop
++        # cannot replace an error close with IDLE during a suspended post.
++        state.turn_active = False
+         # An ERROR planner closes the turn as FAILED, not a clean idle: a model /
+         # safety-policy / rate-limit / provider-overload error must surface as a
+         # failed turn (alongside the error item the mapper now emits), not a
+         # silent empty success that looks identical to a normal reply (#6).
+         close_status = _STATUS_FAILED if _step_is_error_planner(step) else _STATUS_IDLE
++
++    for event in map_step_to_events(step, conversation_id=cascade_id):
++        await _post_event(client, session_id, event)
++
++    if close_status is not None:
+         await _post_event(client, session_id, _status_event(close_status))
+-
+-    return turn_active
+ 
+ 
+ def _step_is_error_planner(step: dict[str, object]) -> bool:
+--- a/omnigent/inner/terminal.py
++++ b/omnigent/inner/terminal.py
+@@ -1130,6 +1130,13 @@
+     _last_pane_snapshot: str | None = field(default=None, repr=False)
+     _last_exit_snapshot: str | None = field(default=None, repr=False)
+     _last_capture_at: float | None = field(default=None, repr=False)
++    _close_task_lock: threading.Lock = field(
++        default_factory=threading.Lock, init=False, repr=False, compare=False
++    )
++    _close_bound_task: asyncio.Task[None] | None = field(
++        default=None, init=False, repr=False, compare=False
++    )
++    _closing: bool = field(default=False, init=False, repr=False, compare=False)
+     _probe_failures: deque[dict[str, object]] = field(
+         default_factory=lambda: deque(maxlen=2 * _IDLE_EXIT_FAILURE_THRESHOLD),
+         init=False,
+@@ -1860,8 +1867,29 @@
+             egress_socket_path=str(self._egress_handle.socket_path),
+         )
+ 
++    def cancel_task_on_close(self, task: asyncio.Task[None]) -> None:
++        """Bind a reader from its event loop, cancelling any previous reader."""
++        with self._close_task_lock:
++            if self._closing:
++                task.cancel()
++                return
++            previous = self._close_bound_task
++            self._close_bound_task = task
++        if previous is not None and previous is not task:
++            with contextlib.suppress(RuntimeError):
++                previous.get_loop().call_soon_threadsafe(previous.cancel)
++
+     async def close(self) -> None:
+         """Kill the tmux session and clean up."""
++        with self._close_task_lock:
++            self._closing = True
++            task = self._close_bound_task
++            self._close_bound_task = None
++        if task is not None:
++            # Terminal tools can close the instance from another event loop.
++            with contextlib.suppress(RuntimeError):
++                task.get_loop().call_soon_threadsafe(task.cancel)
++
+         try:
+             if self.lifecycle_trace.note_cleanup():
+                 logger.info(
+--- a/omnigent/runner/native/orchestration.py
++++ b/omnigent/runner/native/orchestration.py
+@@ -6607,6 +6607,15 @@
+         ),
+     )
+ 
++    terminal_registry = resource_registry.terminal_registry
++    terminal = (
++        terminal_registry.get(session_id, "antigravity", "main")
++        if terminal_registry is not None
++        else None
++    )
++    if terminal_registry is None or terminal is None:
++        return terminal_view
++
+     # Resolve THIS session's own agy tmux pane (socket + target). Used to scope
+     # the cold-start's ``StartCascade`` port to the agy running under this
+     # session's pane (so a multi-agy host cannot cross-bind to a foreign agy) AND,
+@@ -6654,6 +6663,10 @@
+     # refresh-capable auth resolved above. Reuses the same per-session
+     # background-task registry, so a session never runs two readers at once and a
+     # terminal re-create cancels the prior reader.
++    # A resource DELETE can race the cold start above. Never register a reader
++    # for an instance that was removed or replaced while cold start awaited.
++    if terminal_registry.get(session_id, "antigravity", "main") is not terminal:
++        return terminal_view
+     _reader_task = asyncio.create_task(
+         _run_antigravity_reader(
+             base_url=server_url,
+@@ -6664,6 +6677,7 @@
+         ),
+         name=f"antigravity-reader-{session_id}",
+     )
++    terminal.cancel_task_on_close(_reader_task)
+     _register_auto_forwarder_task(session_id, _reader_task)
+ 
+     # Advertise the tmux pane so the executor can deliver the FIRST web turn into

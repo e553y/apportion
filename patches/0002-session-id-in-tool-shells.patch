@@ -1,0 +1,110 @@
+Omnigent 0.18.0 patch 0002: Session id in tool shells (base: Omnigent 0.18.0, upstream tag v0.18.0)
+Modified by e553y.
+
+Apache-2.0 Section 4(b) notice of changes:
+  The 2 existing files listed below were modified from upstream Omnigent 0.18.0
+  (upstream tag v0.18.0, Copyright Databricks, Inc., licensed under Apache-2.0)
+  by e553y.
+  All modifications are distributed under the Apache License, Version 2.0.
+
+Summary:
+  Allows os_env shell execution to accept extra environment variables and sets
+  OMNIGENT_SESSION_ID in the sys_os_shell tool of the session that calls it, so
+  tools such as swarmctl and restartctl can identify that session without an
+  explicit argument.
+
+Target version: 0.18.0
+Files (2):
+# MANIFEST_FORMAT: FILE <relpath> <before_sha256|ABSENT> <after_sha256>
+# FILE omnigent/inner/os_env.py 9bda105977a33e818b5d0261ee714ff4011e3688a45920048136b3f9041b679d 3704ddf240749f3d432de6622de71942d1429c9d572733a7ca4f2913506f3810
+# FILE omnigent/runner/tool_dispatch.py bbc2798990b1c548d8567bcd19f9b69da3404e8d9307b41ccb36c97b1fb2f7f2 e16572b42189797c736e012ca2772012a6f4a75a9012fafe8755ceeaafe9bc91
+
+--- a/omnigent/inner/os_env.py
++++ b/omnigent/inner/os_env.py
+@@ -346,6 +346,7 @@
+         command: str,
+         timeout: int | None = None,
+         max_output: int | None = None,
++        env: Mapping[str, str] | None = None,
+     ) -> OpResult:
+         raise NotImplementedError
+ 
+@@ -958,6 +959,7 @@
+         command: str,
+         timeout: int | None = None,
+         max_output: int | None = None,
++        env: Mapping[str, str] | None = None,
+     ) -> OpResult:
+         if not isinstance(command, str) or not command.strip():
+             return {"error": "command must be a non-empty string"}
+@@ -971,6 +973,8 @@
+         }
+         if max_output is not None:
+             request["max_output"] = max_output
++        if env:
++            request["env"] = {str(k): str(v) for k, v in env.items()}
+         result = await run_sync_on_thread(self._helper.request, request)
+         return cast(OpResult, result)
+ 
+@@ -1134,12 +1138,22 @@
+             max_output_raw if isinstance(max_output_raw, int) else _MAX_TOOL_OUTPUT_CHARS,
+             5_000_000,
+         )
++        env_raw = request.get("env")
++        extra_env: dict[str, str] | None = None
++        if env_raw is not None:
++            if not isinstance(env_raw, dict) or not all(
++                isinstance(k, str) and isinstance(v, str) and "\0" not in k + v
++                for k, v in env_raw.items()
++            ):
++                return {"error": "env must map strings to strings"}
++            extra_env = env_raw
+         return _shell_impl(
+             command=command,
+             timeout=timeout,
+             shell_path=shell_path,
+             cwd=cwd,
+             max_output=max_output,
++            extra_env=extra_env,
+         )
+ 
+     return {"error": f"Unsupported os_env helper operation: {op!r}"}
+@@ -1517,10 +1531,14 @@
+     shell_path: str,
+     cwd: Path,
+     max_output: int = _MAX_TOOL_OUTPUT_CHARS,
++    extra_env: Mapping[str, str] | None = None,
+ ) -> OpResult:
+     """
+     Execute a shell command and return its output.
+ 
++    ``extra_env`` (e.g. ``{"OMNIGENT_SESSION_ID": "..."}``) is laid over the
++    child environment.
++
+     :param command: The shell command to run.
+     :param timeout: Maximum seconds to wait before killing the command.
+     :param shell_path: Absolute path to the shell binary, e.g. ``"/bin/bash"``.
+@@ -1538,7 +1556,7 @@
+         completed = subprocess.run(
+             argv,
+             cwd=str(cwd),
+-            env=_child_shell_env(),
++            env={**_child_shell_env(), **(extra_env or {})},
+             text=True,
+             capture_output=True,
+             timeout=timeout,
+--- a/omnigent/runner/tool_dispatch.py
++++ b/omnigent/runner/tool_dispatch.py
+@@ -7324,9 +7324,12 @@
+             if filesystem_registry is not None and conversation_id is not None:
+                 filesystem_registry.record_change(_path, "modified", conversation_id)
+         elif tool_name == SysOsShellTool.name():
++            # The calling session's id, so tools such as ``swarmctl run bind``
++            # can find their own session without an argument.
+             result = await os_env.shell(
+                 command=cast("str", args.get("command", "")),
+                 timeout=cast("int | None", args.get("timeout")),
++                env={"OMNIGENT_SESSION_ID": conversation_id} if conversation_id else None,
+             )
+         else:
+             return f"Error: {tool_name} not implemented"
